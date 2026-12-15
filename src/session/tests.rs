@@ -1,0 +1,409 @@
+//! Protocol checks use an in-process server with synthetic pixels and input.
+//! No display server, desktop session, clipboard, or host input is accessed.
+use std::{
+    num::{NonZeroU16, NonZeroUsize},
+    sync::atomic::AtomicUsize,
+};
+
+use ironrdp::input::{Database, Operation};
+use ironrdp_server::{
+    BitmapUpdate, Credentials, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent,
+    MouseEvent, PixelFormat as ServerPixelFormat, RdpServer, RdpServerDisplay,
+    RdpServerDisplayUpdates, RdpServerInputHandler, ServerResult,
+};
+
+use super::*;
+
+struct Display {
+    size: Arc<Mutex<DesktopSize>>,
+    changes: tokio::sync::broadcast::Sender<DesktopSize>,
+}
+struct Updates(tokio::sync::broadcast::Receiver<DesktopSize>);
+
+#[async_trait::async_trait]
+impl RdpServerDisplay for Display {
+    async fn size(&mut self) -> DesktopSize {
+        *self.size.lock().unwrap()
+    }
+    async fn updates(
+        &mut self,
+        _: DisplayContext,
+    ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        Ok(Box::new(Updates(self.changes.subscribe())))
+    }
+    fn request_layout(
+        &mut self,
+        layout: ironrdp::displaycontrol::pdu::DisplayControlMonitorLayout,
+    ) {
+        let (width, height) = layout.monitors()[0].dimensions();
+        let size = DesktopSize {
+            width: width as u16,
+            height: height as u16,
+        };
+        *self.size.lock().unwrap() = size;
+        let _ = self.changes.send(size);
+    }
+}
+
+#[async_trait::async_trait]
+impl RdpServerDisplayUpdates for Updates {
+    async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
+        tokio::select! {
+            Ok(size) = self.0.recv() => return Ok(Some(DisplayUpdate::Resize(size))),
+            _ = tokio::time::sleep(Duration::from_millis(30)) => {},
+        }
+        Ok(Some(DisplayUpdate::Bitmap(BitmapUpdate {
+            x: 0,
+            y: 0,
+            width: NonZeroU16::new(32).unwrap(),
+            height: NonZeroU16::new(32).unwrap(),
+            format: ServerPixelFormat::BgrA32,
+            data: [30, 80, 140, 255].repeat(32 * 32).into(),
+            stride: NonZeroUsize::new(32 * 4).unwrap(),
+        })))
+    }
+}
+
+struct InputHandler(Arc<AtomicUsize>);
+
+impl RdpServerInputHandler for InputHandler {
+    fn keyboard(&mut self, _: KeyboardEvent) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+    fn mouse(&mut self, _: MouseEvent) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn server(nla: bool, inputs: Arc<AtomicUsize>) -> (RdpServer, tempfile::TempDir, Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    let rcgen::CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    use tokio_rustls::rustls::{
+        self,
+        pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
+    };
+    use x509_cert::der::Decode as _;
+    let parsed = x509_cert::Certificate::from_der(cert.der().as_ref()).unwrap();
+    let public_key = parsed
+        .tbs_certificate()
+        .subject_public_key_info()
+        .subject_public_key
+        .as_bytes()
+        .unwrap()
+        .to_vec();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![cert.der().clone()],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der())),
+    )
+    .unwrap();
+    // Keep the fixture from exporting server keys while testing client logging policy.
+    config.key_log = Arc::new(rustls::NoKeyLog);
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let builder = RdpServer::builder().with_addr(([127, 0, 0, 1], 0));
+    let builder = if nla {
+        builder.with_hybrid(acceptor, public_key)
+    } else {
+        builder.with_tls(acceptor)
+    };
+    let mut server = builder
+        .with_input_handler(InputHandler(inputs))
+        .with_display_handler(Display {
+            size: Arc::new(Mutex::new(DesktopSize {
+                width: 640,
+                height: 480,
+            })),
+            changes: tokio::sync::broadcast::channel(4).0,
+        })
+        .build();
+    server.set_credentials(Some(Credentials {
+        username: "alice".into(),
+        password: "test-password".into(),
+        domain: None,
+    }));
+    (server, dir, cert.der().to_vec())
+}
+
+async fn next_event(events: &mpsc::Receiver<Event>) -> Event {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match events.try_recv() {
+                Ok(event) => return event,
+                Err(mpsc::TryRecvError::Empty) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await
+                }
+                Err(error) => panic!("worker stopped without a completion event: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("session event deadline")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nla_required_never_downgrades_to_a_tls_only_server() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (mut server, _identity, _) = server(false, Arc::new(AtomicUsize::new(0)));
+            let handle = server.handle().clone();
+            let task = tokio::task::spawn_local(async move { server.run().await });
+            let address = timeout(Duration::from_secs(3), handle.local_addr())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let session = Session::start(
+                Profile {
+                    address: address.to_string(),
+                    username: "alice".into(),
+                    security: Security::Nla,
+                    ..Profile::default()
+                },
+                Zeroizing::new("test-password".into()),
+                None,
+                egui::Context::default(),
+            )
+            .unwrap();
+            loop {
+                match next_event(&session.events).await {
+                    Event::Closed(_) => break,
+                    Event::Certificate(_) | Event::Connected => {
+                        panic!("NLA-only client accepted TLS-only negotiation")
+                    }
+                    _ => {}
+                }
+            }
+            task.abort();
+            let _ = task.await;
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tls_and_nla_connections_render_pixels_and_deliver_input() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for (nla, remembered) in [(false, false), (true, false), (false, true)] {
+                let inputs = Arc::new(AtomicUsize::new(0));
+                let (mut server, _identity, certificate) = server(nla, inputs.clone());
+                let handle = server.handle().clone();
+                let task = tokio::task::spawn_local(async move { server.run().await });
+                let address = timeout(Duration::from_secs(3), handle.local_addr())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let session = Session::start(
+                    Profile {
+                        address: address.to_string(),
+                        username: "alice".into(),
+                        width: 640,
+                        height: 480,
+                        security: if nla { Security::Nla } else { Security::Tls },
+                        ..Profile::default()
+                    },
+                    Zeroizing::new("test-password".into()),
+                    remembered.then(|| fingerprint(&certificate)),
+                    egui::Context::default(),
+                )
+                .unwrap();
+                let mut approved = false;
+                loop {
+                    match next_event(&session.events).await {
+                        Event::Certificate(challenge) => {
+                            assert!(!approved, "certificate was requested more than once");
+                            assert!(
+                                !remembered,
+                                "remembered certificate should not prompt again"
+                            );
+                            assert_eq!(challenge.endpoint, address.to_string());
+                            assert_eq!(challenge.fingerprint, fingerprint(&certificate));
+                            assert!(challenge.previous.is_none());
+                            challenge.reply.send(true).unwrap();
+                            approved = true;
+                        }
+                        Event::Connected => {
+                            assert!(
+                                approved || remembered,
+                                "connected without certificate consent"
+                            );
+                            break;
+                        }
+                        Event::Closed(reason) => panic!("connection failed (NLA {nla}): {reason}"),
+                        Event::Status(_) | Event::ResizeReady(_) | Event::ResizeFailed(_) => {}
+                    }
+                }
+                timeout(Duration::from_secs(5), async {
+                    loop {
+                        if let Some(frame) = session.frame.lock().unwrap().as_ref()
+                            && frame.rgba[..4] == [140, 80, 30, 255]
+                        {
+                            assert_eq!([frame.width, frame.height], [640, 480]);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("decoded server pixels");
+                let mut keyboard = Database::new();
+                session
+                    .send(
+                        keyboard
+                            .apply([
+                                Operation::UnicodeKeyPressed('a'),
+                                Operation::UnicodeKeyReleased('a'),
+                            ])
+                            .to_vec(),
+                    )
+                    .unwrap();
+                timeout(Duration::from_secs(3), async {
+                    while inputs.load(Ordering::Relaxed) < 2 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("server received input");
+                loop {
+                    match next_event(&session.events).await {
+                        Event::ResizeReady(true) => break,
+                        Event::Closed(reason) => {
+                            panic!("closed before resize capability: {reason}")
+                        }
+                        _ => {}
+                    }
+                }
+                for expected in [[800, 601], [1024, 768]] {
+                    session.resize(expected[0] + 1, expected[1]).unwrap();
+                    timeout(Duration::from_secs(8), async {
+                        loop {
+                            if let Some(frame) = session.frame.lock().unwrap().as_ref()
+                                && [frame.width, frame.height] == expected
+                                && frame.rgba[..4] == [140, 80, 30, 255]
+                            {
+                                break;
+                            }
+                            if let Ok(Event::Closed(reason)) = session.events.try_recv() {
+                                panic!("closed during live resize: {reason}");
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .expect("live resize and graphics after reactivation");
+                }
+                session.cancel.send(true).unwrap();
+                loop {
+                    if matches!(next_event(&session.events).await, Event::Closed(_)) {
+                        break;
+                    }
+                }
+                drop(session);
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rejected_certificate_prevents_sign_in() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let inputs = Arc::new(AtomicUsize::new(0));
+            let (mut server, _identity, _) = server(false, inputs);
+            let handle = server.handle().clone();
+            let task = tokio::task::spawn_local(async move { server.run().await });
+            let address = timeout(Duration::from_secs(3), handle.local_addr())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let session = Session::start(
+                Profile {
+                    address: address.to_string(),
+                    username: "alice".into(),
+                    security: Security::Tls,
+                    ..Profile::default()
+                },
+                Zeroizing::new("test-password".into()),
+                Some("previous-fingerprint".into()),
+                egui::Context::default(),
+            )
+            .unwrap();
+            let mut rejected = false;
+            loop {
+                match next_event(&session.events).await {
+                    Event::Certificate(challenge) => {
+                        assert_eq!(challenge.previous.as_deref(), Some("previous-fingerprint"));
+                        challenge.reply.send(false).unwrap();
+                        rejected = true;
+                    }
+                    Event::Connected => panic!("connected despite rejecting the certificate"),
+                    Event::Closed(_) => {
+                        assert!(rejected);
+                        break;
+                    }
+                    Event::Status(_) | Event::ResizeReady(_) | Event::ResizeFailed(_) => {}
+                }
+            }
+            drop(session);
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropping_session_cancels_pending_certificate_prompt() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (mut server, _identity, _) = server(false, Arc::new(AtomicUsize::new(0)));
+            let handle = server.handle().clone();
+            let task = tokio::task::spawn_local(async move { server.run().await });
+            let address = timeout(Duration::from_secs(3), handle.local_addr())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let mut session = Session::start(
+                Profile {
+                    address: address.to_string(),
+                    username: "alice".into(),
+                    security: Security::Tls,
+                    ..Profile::default()
+                },
+                Zeroizing::new("test-password".into()),
+                None,
+                egui::Context::default(),
+            )
+            .unwrap();
+            let pending_prompt = loop {
+                match next_event(&session.events).await {
+                    Event::Certificate(challenge) => break challenge,
+                    Event::Status(_) | Event::ResizeReady(_) | Event::ResizeFailed(_) => {}
+                    _ => panic!("expected certificate approval before connecting"),
+                }
+            };
+            let events = std::mem::replace(&mut session.events, mpsc::channel().1);
+            drop(session);
+            assert!(matches!(
+                timeout(Duration::from_secs(2), next_event(&events))
+                    .await
+                    .unwrap(),
+                Event::Closed(_)
+            ));
+            // Keep the prompt alive until after the worker exits; cancellation must
+            // not rely on the GUI dropping its reply sender.
+            drop(pending_prompt);
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        })
+        .await;
+}

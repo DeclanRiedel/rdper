@@ -1,0 +1,25 @@
+[advisories]
+db-urls = ["https://github.com/RustSec/advisory-db"]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+unused-ignored-advisory = "deny"
+# Reviewed 2026-12-15. These IDs are maintenance notices, not vulnerability
+# exceptions. New vulnerability advisories remain blocking, including for these crates.
+ignore = [
+  { id = "RUSTSEC-2026-0441", reason = "pin-utils via async-dnssd/sspi. No patched async-dnssd release in the current dependency graph. Remove when SSPI updates DNS discovery." },
+  { id = "RUSTSEC-2026-0192", reason = "ttf-parser via ab_glyph/egui. UI fonts are embedded trusted assets; remote desktops supply pixels. Remove when egui migrates its font stack." },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names via keyring/secret-service/zbus 4. Names moved into zbus 6. Remove when the credential backend migrates to zbus 6." },
+  { id = "RUSTSEC-2026-0370", reason = "zvariant via keyring/secret-service/zbus 4. Wire types moved into zbus 6. Remove when the credential backend migrates to zbus 6." },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive via keyring/secret-service/zbus 4. Macros moved into zbus 6. Remove when the credential backend migrates to zbus 6." },
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+deny = [{ name = "heapless", version = "<0.9.4", reason = "Known unsound collection implementations; use the iso7816 compatibility patch until upstream migrates." }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

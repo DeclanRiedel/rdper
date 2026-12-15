@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=rdper
+Comment=Connect to a remote desktop
+Exec=rdper
+Icon=rdper
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=RDP;Remote;Desktop;
+StartupWMClass=io.github.rdper
