@@ -11,12 +11,18 @@ $Terminal = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
 $Rdp = Join-Path $Terminal 'WinStations\RDP-Tcp'
 $OldDeny = (Get-ItemProperty $Terminal).fDenyTSConnections
 $OldNla = (Get-ItemProperty $Rdp).UserAuthentication
+$Settings = $null
 try {
-    New-NetFirewallRule -Name 'rdper-lab-private' -DisplayName 'rdper disposable lab' -Direction Inbound -Action Block -Protocol TCP -LocalPort 3389 -RemoteAddress @('0.0.0.0-126.255.255.255','128.0.0.0-255.255.255.255','::/0') | Out-Null
+    $Interfaces = @(Get-NetIPInterface | Where-Object { $_.InterfaceIndex -ne 1 } | Select-Object -ExpandProperty InterfaceAlias -Unique)
+    if ($Interfaces.Count -eq 0) { throw 'No external network interfaces were found.' }
+    New-NetFirewallRule -Name 'rdper-lab-private' -DisplayName 'rdper disposable lab' -Direction Inbound -Action Block -Protocol TCP -LocalPort 3389 -InterfaceAlias $Interfaces -RemoteAddress Any | Out-Null
     New-LocalUser -Name $User -Password (ConvertTo-SecureString $Password -AsPlainText -Force) | Out-Null
     Add-LocalGroupMember -SID 'S-1-5-32-555' -Member $User
     Set-ItemProperty $Terminal -Name fDenyTSConnections -Value 0
     Set-ItemProperty $Rdp -Name UserAuthentication -Value 1
+    $Settings = Get-CimInstance -Namespace 'root/cimv2/terminalservices' -ClassName Win32_TerminalServiceSetting
+    $Enabled = Invoke-CimMethod -InputObject $Settings -MethodName SetAllowTSConnections -Arguments @{AllowTSConnections=[uint32]1;ModifyFirewallException=[uint32]0}
+    if ($Enabled.ReturnValue -ne 0) { throw 'Could not enable the private RDP listener.' }
     Start-Service TermService
     $Certificate = $null
     for ($Attempt = 0; $Attempt -lt 30; $Attempt++) {
@@ -37,5 +43,9 @@ try {
     Remove-LocalUser $User -ErrorAction SilentlyContinue
     Set-ItemProperty $Terminal -Name fDenyTSConnections -Value $OldDeny
     Set-ItemProperty $Rdp -Name UserAuthentication -Value $OldNla
+    if ($Settings) {
+        $Allowed = if ($OldDeny -eq 0) { [uint32]1 } else { [uint32]0 }
+        Invoke-CimMethod -InputObject $Settings -MethodName SetAllowTSConnections -Arguments @{AllowTSConnections=$Allowed;ModifyFirewallException=[uint32]0} -ErrorAction SilentlyContinue | Out-Null
+    }
     Remove-NetFirewallRule -Name 'rdper-lab-private' -ErrorAction SilentlyContinue
 }

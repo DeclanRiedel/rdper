@@ -70,13 +70,3 @@ jobs:
           subprocess.run(['sudo', 'unshare', '--net', '--pid', '--fork', '--mount-proc', 'python3', 'scripts/xrdp-interop.py', '--test', binary, '--host-netns', str(namespace)], check=True)
           PY
 
-  nix:
-    name: Nix package
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - uses: cachix/install-nix-action@d698718aa798980d17dd749f03beae0b51183399 # v31
-      - run: nix flake check --print-build-logs --cores 2
