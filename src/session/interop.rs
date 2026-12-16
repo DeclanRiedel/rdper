@@ -63,7 +63,9 @@ async fn real_server_interoperability() {
             let painted = session.frame.lock().unwrap().take().is_some_and(|frame| {
                 frame
                     .rgba
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .any(|pixel| pixel[..3] != [0, 0, 0])
             });
             if connected && painted {
