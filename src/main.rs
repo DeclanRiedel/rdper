@@ -4,6 +4,7 @@ mod app;
 mod auth_network;
 mod clipboard;
 mod config;
+mod contacts;
 mod credentials;
 mod cursor;
 mod display_channel;

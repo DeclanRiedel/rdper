@@ -26,6 +26,8 @@ pub(super) struct Desktop {
     pub(super) cursor: RemoteCursor,
     pub(super) cursor_texture: Option<egui::TextureHandle>,
     pub(super) notice: Option<String>,
+    pub(super) first_connected: bool,
+    pub(super) has_connected: bool,
 }
 
 impl Default for Desktop {
@@ -49,6 +51,8 @@ impl Default for Desktop {
             cursor: RemoteCursor::Default,
             cursor_texture: None,
             notice: None,
+            first_connected: false,
+            has_connected: false,
         }
     }
 }
@@ -103,6 +107,10 @@ impl Desktop {
             match event {
                 Event::Status(status) => self.status = status.into(),
                 Event::Connected => {
+                    if !self.has_connected {
+                        self.first_connected = true;
+                        self.has_connected = true;
+                    }
                     self.connected = true;
                     self.status = "Connected".into();
                 }

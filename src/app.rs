@@ -16,6 +16,7 @@ use crate::{
     session::{RemoteCursor, Session},
 };
 
+mod contact_actions;
 mod desktop;
 use desktop::Desktop;
 
@@ -54,6 +55,8 @@ pub struct App {
     import_path: Option<String>,
     import_result: Option<std::sync::mpsc::Receiver<Result<Vec<Profile>, String>>>,
     last_contact_click: Option<(Uuid, Instant)>,
+    export_path: Option<String>,
+    export_result: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
 }
 
 impl App {
@@ -118,6 +121,8 @@ impl App {
             import_path: None,
             import_result: None,
             last_contact_click: None,
+            export_path: None,
+            export_result: None,
         }
     }
 
@@ -402,6 +407,32 @@ impl App {
         for desktop in &mut self.background {
             desktop.poll(ctx, false);
         }
+        let mut recent = Vec::new();
+        for desktop in std::iter::once(&mut self.remote).chain(self.background.iter_mut()) {
+            if std::mem::take(&mut desktop.first_connected)
+                && let Some(profile) = &desktop.active_profile
+            {
+                recent.push(profile.id);
+            }
+        }
+        if !recent.is_empty() {
+            self.mark_recent(&recent);
+        }
+        if let Some(result) = self
+            .export_result
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            self.export_result = None;
+            match result {
+                Ok(()) => {
+                    self.export_path = None;
+                    self.notice =
+                        Some("Contacts exported without passwords or certificate trust.".into());
+                }
+                Err(error) => self.notice = Some(error),
+            }
+        }
     }
 
     fn park_current(&mut self) {
@@ -423,7 +454,7 @@ impl App {
                 self.remote = self.background.swap_remove(index);
             }
         }
-        self.draft = self.remote.active_profile.clone().unwrap_or(profile);
+        self.draft = profile;
         self.clear_password();
         self.notice = None;
         self.focus_host = false;
@@ -441,7 +472,16 @@ impl App {
                 let result = (|| -> Result<Vec<Profile>> {
                     let mut profiles = Vec::new();
                     for path in paths {
-                        profiles.extend(crate::import::read(&path)?);
+                        profiles.extend(
+                            if path
+                                .extension()
+                                .is_some_and(|extension| extension == "json")
+                            {
+                                crate::contacts::read(&path)?
+                            } else {
+                                crate::import::read(&path)?
+                            },
+                        );
                         anyhow::ensure!(
                             profiles.len() <= 1000,
                             "Import at most 1000 contacts at a time."
@@ -463,7 +503,7 @@ impl App {
             return;
         };
         egui::Modal::new(egui::Id::new("import_contacts")).show(ctx, |ui| {
-            ui.label("Remmina file or folder");
+            ui.label("Remmina file or folder, or rdper contacts JSON");
             ui.add(egui::TextEdit::singleline(&mut path).desired_width(420.0));
             self.import_path = Some(path.clone());
             ui.horizontal(|ui| {
@@ -511,7 +551,7 @@ impl App {
                         || (search.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter)))
                     {
-                        let matches: Vec<_> = self
+                        let mut matches: Vec<_> = self
                             .settings
                             .connections
                             .iter()
@@ -522,6 +562,7 @@ impl App {
                             })
                             .cloned()
                             .collect();
+                        crate::contacts::sort(&mut matches, self.settings.contact_sort);
                         if !matches.is_empty() {
                             let current = matches.iter().position(|p| p.id == self.draft.id);
                             let direction = ui.input(|input| {
@@ -562,7 +603,7 @@ impl App {
                         if ui
                             .add_enabled(
                                 self.import_result.is_none(),
-                                egui::Button::new("Import Remmina…"),
+                                egui::Button::new("Import contacts…"),
                             )
                             .clicked()
                         {
@@ -570,11 +611,48 @@ impl App {
                                 Some(crate::import::default_path().to_string_lossy().into_owned());
                             ui.close();
                         }
+                        if ui
+                            .add_enabled(
+                                self.export_result.is_none()
+                                    && !self.settings.connections.is_empty(),
+                                egui::Button::new("Export contacts…"),
+                            )
+                            .clicked()
+                        {
+                            let base = directories::UserDirs::new()
+                                .and_then(|dirs| dirs.download_dir().map(std::path::Path::to_owned))
+                                .or_else(|| {
+                                    directories::BaseDirs::new()
+                                        .map(|dirs| dirs.home_dir().to_owned())
+                                })
+                                .unwrap_or_default();
+                            self.export_path = Some(
+                                base.join("rdper-contacts.json")
+                                    .to_string_lossy()
+                                    .into_owned(),
+                            );
+                            ui.close();
+                        }
+                        let previous = self.settings.contact_sort;
+                        ui.separator();
+                        for sort in [crate::contacts::Sort::Name, crate::contacts::Sort::Recent] {
+                            ui.selectable_value(
+                                &mut self.settings.contact_sort,
+                                sort,
+                                format!("Sort: {}", sort.label()),
+                            );
+                        }
+                        if self.settings.contact_sort != previous
+                            && let Err(error) = self.persist()
+                        {
+                            self.settings.contact_sort = previous;
+                            self.notice = Some(format!("Could not save sorting: {error:#}"));
+                        }
                     });
                 });
                 ui.add_space(4.0);
                 let query = self.search.to_lowercase();
-                let profiles: Vec<_> = self
+                let mut profiles: Vec<_> = self
                     .settings
                     .connections
                     .iter()
@@ -593,6 +671,7 @@ impl App {
                     })
                     .cloned()
                     .collect();
+                crate::contacts::sort(&mut profiles, self.settings.contact_sort);
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if profiles.is_empty() && !query.is_empty() {
                         ui.label(RichText::new("No matches").small().color(MUTED));
@@ -625,7 +704,12 @@ impl App {
                         };
                         let mut button = egui::Button::image_and_text(
                             Icon::Desktop.image(),
-                            RichText::new(format!("{indicator}{}", profile.title())).color(
+                            RichText::new(format!(
+                                "{indicator}{}{}",
+                                if profile.favorite { "★ " } else { "" },
+                                profile.title()
+                            ))
+                            .color(
                                 if active && self.remote.connected {
                                     Color32::WHITE
                                 } else {
@@ -669,6 +753,17 @@ impl App {
                             }
                         }
                         response.context_menu(|ui| {
+                            if ui
+                                .button(if profile.favorite {
+                                    "Unfavorite"
+                                } else {
+                                    "Favorite"
+                                })
+                                .clicked()
+                            {
+                                self.toggle_favorite(profile.id);
+                                ui.close();
+                            }
                             if ui
                                 .button(if active || live_session {
                                     "Switch"
@@ -1255,7 +1350,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
-        if self.import_result.is_some() {
+        if self.import_result.is_some() || self.export_result.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         if !self.remote.capture
@@ -1282,7 +1377,10 @@ impl eframe::App for App {
                     .dropped_files
                     .iter()
                     .filter_map(|file| file.path.clone())
-                    .filter(|path| path.extension().is_some_and(|ext| ext == "remmina"))
+                    .filter(|path| {
+                        path.extension()
+                            .is_some_and(|ext| ext == "remmina" || ext == "json")
+                    })
                     .collect()
             });
             if !paths.is_empty() {
@@ -1416,6 +1514,7 @@ impl eframe::App for App {
         self.certificate_dialog(ctx);
         self.delete_dialog(ctx);
         self.import_dialog(ctx);
+        self.export_dialog(ctx);
         if self.fullscreen && self.remote.session.is_none() {
             self.fullscreen = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));

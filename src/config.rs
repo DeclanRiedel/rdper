@@ -45,6 +45,8 @@ pub struct Profile {
     pub auto_reconnect: bool,
     pub share_clipboard: bool,
     pub remote_scale: u32,
+    pub favorite: bool,
+    pub last_connected: Option<u64>,
 }
 
 impl Default for Profile {
@@ -65,6 +67,8 @@ impl Default for Profile {
             auto_reconnect: true,
             share_clipboard: false,
             remote_scale: 100,
+            favorite: false,
+            last_connected: None,
         }
     }
 }
@@ -95,6 +99,7 @@ impl Profile {
         Self {
             id: Uuid::new_v4(),
             name: format!("{} copy", self.title()),
+            last_connected: None,
             ..self.clone()
         }
     }
@@ -233,6 +238,7 @@ impl Endpoint {
 pub struct Settings {
     pub connections: Vec<Profile>,
     pub certificates: BTreeMap<String, String>,
+    pub contact_sort: crate::contacts::Sort,
 }
 
 pub struct Store {
