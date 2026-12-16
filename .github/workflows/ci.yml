@@ -69,4 +69,3 @@ jobs:
           namespace = pathlib.Path('/proc/self/ns/net').stat().st_ino
           subprocess.run(['sudo', 'unshare', '--net', '--pid', '--fork', '--mount-proc', 'python3', 'scripts/xrdp-interop.py', '--test', binary, '--host-netns', str(namespace)], check=True)
           PY
-
