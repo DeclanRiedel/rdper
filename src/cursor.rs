@@ -10,6 +10,12 @@ impl Budget {
         ensure!(
             pointer.width <= 512
                 && pointer.height <= 512
+                && (pointer.width > 0 || pointer.height == 0)
+                && (pointer.height > 0 || pointer.width == 0)
+                && (pointer.hotspot_x < pointer.width
+                    || (pointer.width == 0 && pointer.hotspot_x == 0))
+                && (pointer.hotspot_y < pointer.height
+                    || (pointer.height == 0 && pointer.hotspot_y == 0))
                 && pointer.bitmap_data.len()
                     == usize::from(pointer.width) * usize::from(pointer.height) * 4,
             "Unsupported remote cursor size."
@@ -70,5 +76,32 @@ mod tests {
             retained.push(pointer);
         }
         assert!(budget.admit(&shape(512)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod malformed_tests {
+    use super::*;
+    #[test]
+    fn malformed_hotspots_dimensions_and_pixel_lengths_are_rejected() {
+        for (width, height, x, y, length) in [
+            (1, 1, 1, 0, 4),
+            (1, 1, 0, 1, 4),
+            (0, 1, 0, 0, 0),
+            (513, 1, 0, 0, 2052),
+            (2, 2, 0, 0, 15),
+        ] {
+            let pointer = Arc::new(DecodedPointer {
+                width,
+                height,
+                hotspot_x: x,
+                hotspot_y: y,
+                bitmap_data: vec![0; length],
+            });
+            assert!(Budget::default().admit(&pointer).is_err());
+        }
+        Budget::default()
+            .admit(&Arc::new(DecodedPointer::new_invisible()))
+            .unwrap();
     }
 }

@@ -25,3 +25,29 @@ jobs:
           persist-credentials: false
       - uses: cachix/install-nix-action@d698718aa798980d17dd749f03beae0b51183399 # v31
       - run: nix develop --command cargo deny --locked check advisories bans sources
+
+  parser-campaigns:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          cache-on-failure: true
+      - name: Linux dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev bubblewrap
+      - name: Build parser test binary
+        run: cargo test --locked --release --bin rdper --no-run --message-format=json > parser-artifacts.json
+      - name: Allow isolated user namespaces on this disposable runner
+        run: |
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Bounded parser mutation campaigns
+        run: python3 scripts/fuzz-parsers.py --artifacts parser-artifacts.json --iterations 250000 --seed "${{ github.run_number }}"

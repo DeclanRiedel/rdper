@@ -64,7 +64,7 @@ pub fn read(path: &Path) -> Result<Vec<Profile>> {
     Ok(profiles)
 }
 
-fn parse(text: &str) -> Result<Option<Profile>> {
+pub(crate) fn parse(text: &str) -> Result<Option<Profile>> {
     let mut section = false;
     let mut fields = BTreeMap::new();
     for line in text.lines().map(str::trim) {

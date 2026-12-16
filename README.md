@@ -121,6 +121,10 @@ nix flake check
 
 Protocol tests start a loopback-only IronRDP server with synthetic pixels and input handlers. They verify TLS and NLA sign-in, explicit certificate approval/rejection, rendering, input delivery, and repeated live resizing without opening a window or accessing the user's desktop. Credential tests cover saving, loading, deletion, identity changes, stale replies, and backend failure without accessing the user's vault. The ignored `system_keyring_roundtrip` test requires an explicitly provisioned private vault and `RDPER_PRIVATE_KEYRING_TEST=1`.
 
+The regular test suite includes six reproducible mutation campaigns: Unicode clipboard text, CLIPRDR PDUs, pointer updates/cache admission, display-channel messages, Remmina metadata and portable contacts. Each uses 2000 mutations of bounded synthetic inputs. The weekly/manual Security workflow runs 250000 mutations per campaign, with a changing reproducible seed, inside a network-isolated bubblewrap sandbox. It exposes only the read-only test binary/system libraries and a 64 MiB scratch filesystem, with CPU, memory, process, file-size and four-minute wall-clock limits. It fails if isolation is unavailable. These campaigns use mutation and parser-acceptance feedback, not coverage-guided fuzzing.
+
+For a larger local campaign, build the release test binary with `cargo test --locked --release --bin rdper --no-run --message-format=json > parser-artifacts.json`, then run `python3 scripts/fuzz-parsers.py --artifacts parser-artifacts.json --iterations 250000 --seed 12345` on Linux with bubblewrap. Reuse the printed seed and iteration count when reproducing a failure. The fixture inputs contain no real contacts or credentials. Stalled-negotiation cancellation, malformed negotiation, repeated initial transport loss and cursor-shape validation also have regression tests.
+
 `cargo run --example test_server` starts a loopback-only synthetic desktop with disposable credentials (`alice` / `test-password`) and prints its address and certificate fingerprint. Use it for GUI checks inside an isolated agent desktop.
 
 Source layout:

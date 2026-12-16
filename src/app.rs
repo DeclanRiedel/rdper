@@ -847,6 +847,14 @@ impl App {
         self.remote.reveal_active = false;
     }
 
+    fn modal_open(&self) -> bool {
+        self.import_path.is_some()
+            || self.export_path.is_some()
+            || self.delete_id.is_some()
+            || self.trust_open
+            || self.remote.certificate.is_some()
+    }
+
     fn editor(&mut self, ui: &mut egui::Ui) {
         let saved = self
             .settings
@@ -1148,6 +1156,7 @@ impl App {
                 );
                 let visible = rect.intersect(ui.clip_rect());
                 if self.remote.connected
+                    && !self.modal_open()
                     && (response.clicked()
                         || response.drag_started()
                         || ui.input(|input| {
@@ -1165,7 +1174,8 @@ impl App {
                     response.surrender_focus();
                     self.remote.capture = false;
                 }
-                if !self.remote.connected
+                if self.modal_open()
+                    || !self.remote.connected
                     || !ui.input(|input| input.focused)
                     || !response.has_focus()
                 {
@@ -1390,6 +1400,9 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.modal_open() {
+            self.remote.release();
+        }
         self.poll(ctx);
         if self.import_result.is_some() || self.export_result.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));

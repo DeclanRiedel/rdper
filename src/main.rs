@@ -10,6 +10,8 @@ mod cursor;
 mod diagnostics;
 mod display_channel;
 mod framebuffer;
+#[cfg(test)]
+mod fuzzing;
 mod hardening;
 mod icons;
 mod import;

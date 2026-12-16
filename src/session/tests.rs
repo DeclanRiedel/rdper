@@ -541,3 +541,80 @@ async fn malformed_negotiation_reports_protocol_failure_without_retry() {
     }
     server.await.unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancellation_closes_transport_while_server_stalls_in_negotiation() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let session = Session::start(
+        Profile {
+            address: address.to_string(),
+            username: "alice".into(),
+            ..Profile::default()
+        },
+        Zeroizing::new("fixture-password".into()),
+        None,
+        egui::Context::default(),
+    )
+    .unwrap();
+    let (mut peer, _) = timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut request = [0; 1024];
+    assert!(
+        timeout(Duration::from_secs(3), peer.read(&mut request))
+            .await
+            .unwrap()
+            .unwrap()
+            > 0
+    );
+    // The peer deliberately sends no reply. Cancel must interrupt the pending read.
+    drop(session);
+    assert_eq!(
+        timeout(Duration::from_secs(2), peer.read(&mut request))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn repeated_initial_transport_loss_never_starts_automatic_retries() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    for _ in 0..8 {
+        let session = Session::start(
+            Profile {
+                address: address.to_string(),
+                username: "alice".into(),
+                auto_reconnect: true,
+                ..Profile::default()
+            },
+            Zeroizing::new("fixture-password".into()),
+            None,
+            egui::Context::default(),
+        )
+        .unwrap();
+        let (peer, _) = timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(peer);
+        loop {
+            match next_event(&session.events).await {
+                Event::Closed(_) => break,
+                Event::Reconnecting { .. } => panic!("an unestablished connection was retried"),
+                _ => {}
+            }
+        }
+        drop(session);
+    }
+    assert!(
+        timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+}
