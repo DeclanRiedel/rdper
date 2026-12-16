@@ -49,6 +49,8 @@ Addresses can be hostnames, IPv4 addresses, or IPv6 addresses. Port defaults to 
 
 **Options** contains domain, security, display mode, and desktop resolution. While connected, open the resolution control in the toolbar to choose fit to window, actual size with 50–200% zoom, or automatic remote resizing. Presets and custom dimensions can change the remote resolution without disconnecting when the server supports the RDP Display Control channel. A reconnect action is available for other servers. Display preferences are saved per contact. The menu icon hides the sidebar; the active contact has a solid midnight-green background. Double-click a contact or press Enter in search to connect. Ctrl+K (Cmd+K on macOS, after releasing the remote keyboard with F8) focuses search; Up/Down selects matches. Right-click a contact to duplicate it. The contacts menu imports Remmina files or a folder; dropping `.remmina` files onto rdper also imports them. Imports skip duplicates and never copy passwords, certificate trust, or plaintext RDP settings. SSH-tunnel profiles require a separately configured tunnel.
 
+Click another contact to switch sessions or open its connection form. Existing sessions stay connected. The selected connected contact has a green fill; other open contacts have a small state indicator. Switching releases held keys and disables clipboard exchange for the background session. Right-click an open contact to close only that connection. Up to eight session views may be open at once; closed/error views can also be dismissed from that menu. Background graphics remain coalesced until selected.
+
 Options also provides server keyboard layouts (US, UK, German, French, Spanish, Dvorak), 100/150/200% remote UI scaling, automatic reconnect, and optional text clipboard sharing. macOS Command shortcuts map to remote Ctrl; the keyboard menu sends Ctrl+Alt+Del, Alt+Tab, or Windows/Super explicitly. Ctrl+Alt+Enter toggles fullscreen. Actual-size mode uses nearest-neighbor rendering; fit mode uses smooth scaling. Server cursors are drawn within the remote desktop, without moving the local pointer.
 
 After a previously established connection drops, automatic reconnect makes at most three attempts with 1/2/4-second delays; a stable 30-second session resets that budget. Cancel stops retries. Authentication, certificate, protocol, logout, and server termination failures stop retries. Pending input is discarded and the verified certificate remains pinned in memory across retries. Reconnection starts a fresh RDP connection; session restoration depends on server policy.
@@ -62,7 +64,7 @@ Windows servers need Remote Desktop enabled and an account allowed to log in. Li
 ## What's included
 
 - Searchable saved connections with keyboard access, create, edit, duplicate, delete, and Remmina import.
-- One embedded desktop session at a time.
+- Up to eight embedded desktop sessions, switched through the contacts sidebar.
 - TLS and CredSSP/NLA authentication, including an optional domain.
 - System certificate validation and explicit certificate exceptions.
 - Keyboard input, Unicode text, mouse buttons, dragging, and scrolling.
@@ -75,7 +77,7 @@ Windows servers need Remote Desktop enabled and an account allowed to log in. Li
 
 ## Current limits
 
-This is an initial client, not full Remmina feature parity. Audio, rich clipboard/file redirection, RD Gateway, SSH tunnels, multi-monitor sessions, tabs, and H.264 graphics are not implemented. F8 and Ctrl+Alt+Enter are reserved locally. Text uses Unicode input; select the matching remote keyboard layout for physical shortcut scan codes. Servers must support fast-path input and Unicode keyboard events.
+This is an initial client, not full Remmina feature parity. Audio, rich clipboard/file redirection, RD Gateway, SSH tunnels, multi-monitor sessions and H.264 graphics are not implemented. F8 and Ctrl+Alt+Enter are reserved locally. Text uses Unicode input; select the matching remote keyboard layout for physical shortcut scan codes. Servers must support fast-path input and Unicode keyboard events.
 
 CI builds/tests Linux, Windows, and macOS. Separate opt-in probes check native Windows RDP on a disposable Windows runner and xrdp backed by a private Xvnc display in a network namespace. These lab fixtures do not cover every Windows policy, real-domain Kerberos, Linux desktop environment, or hardware setup.
 

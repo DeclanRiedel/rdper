@@ -94,7 +94,10 @@ impl RdpServerInputHandler for InputHandler {
     }
 }
 
-fn server(nla: bool, inputs: Arc<AtomicUsize>) -> (RdpServer, tempfile::TempDir, Vec<u8>) {
+pub(crate) fn server(
+    nla: bool,
+    inputs: Arc<AtomicUsize>,
+) -> (RdpServer, tempfile::TempDir, Vec<u8>) {
     let dir = tempfile::tempdir().unwrap();
     let rcgen::CertifiedKey { cert, key_pair } =
         rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();

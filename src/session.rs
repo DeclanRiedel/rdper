@@ -35,7 +35,7 @@ use crate::{
 #[cfg(test)]
 mod interop;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub struct CertificateChallenge {
     pub endpoint: String,
