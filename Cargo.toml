@@ -28,7 +28,7 @@ zeroize = "1"
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.29", features = ["process", "resource"] }
+nix = { version = "0.32", features = ["process", "resource"] }
 
 [dev-dependencies]
 async-trait = "0.1"
