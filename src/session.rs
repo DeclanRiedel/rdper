@@ -433,6 +433,7 @@ async fn run(
     let mut paste_deadline: Option<Instant> = None;
     let mut paste_failed = false;
     let mut shortcuts = crate::input::ShortcutState::default();
+    let mut cursor_budget = crate::cursor::Budget::default();
     let mut repaint = tokio::time::interval(Duration::from_millis(33));
     repaint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -517,13 +518,7 @@ async fn run(
                 ActiveStageOutput::PointerDefault => output.cursor(RemoteCursor::Default),
                 ActiveStageOutput::PointerHidden => output.cursor(RemoteCursor::Hidden),
                 ActiveStageOutput::PointerBitmap(pointer) => {
-                    ensure!(
-                        pointer.width <= 512
-                            && pointer.height <= 512
-                            && pointer.bitmap_data.len()
-                                == usize::from(pointer.width) * usize::from(pointer.height) * 4,
-                        "Unsupported remote cursor size."
-                    );
+                    cursor_budget.admit(&pointer)?;
                     output.cursor(RemoteCursor::Bitmap(pointer));
                 }
                 ActiveStageOutput::Terminate(reason) => {

@@ -5,6 +5,7 @@ mod auth_network;
 mod clipboard;
 mod config;
 mod credentials;
+mod cursor;
 mod display_channel;
 mod framebuffer;
 mod hardening;
