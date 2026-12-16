@@ -25,8 +25,15 @@ use tokio::{
 use zeroize::Zeroizing;
 
 use crate::config::{Endpoint, Profile, Security, normalized_size};
+pub use crate::framebuffer::Frame;
 use crate::tls::fingerprint;
+use crate::{
+    framebuffer::Region,
+    reconnect::{Backoff, TransportFailure},
+};
 
+#[cfg(test)]
+mod interop;
 #[cfg(test)]
 mod tests;
 
@@ -44,26 +51,35 @@ pub enum Event {
     Connected,
     ResizeReady(bool),
     ResizeFailed(&'static str),
+    Reconnecting { attempt: u8, delay: u64 },
+    Clipboard(Zeroizing<String>),
+    Notice(&'static str),
     Closed(String),
 }
 
-pub struct Frame {
-    pub width: u16,
-    pub height: u16,
-    pub rgba: Vec<u8>,
+#[derive(Default)]
+pub enum RemoteCursor {
+    #[default]
+    Default,
+    Hidden,
+    Bitmap(Arc<ironrdp::graphics::pointer::DecodedPointer>),
 }
 
 pub struct Session {
     pub events: mpsc::Receiver<Event>,
     pub frame: Arc<Mutex<Option<Frame>>>,
+    pub cursor: Arc<Mutex<Option<RemoteCursor>>>,
     input: async_mpsc::Sender<Command>,
     cancel: watch::Sender<bool>,
     cancelled: Arc<AtomicBool>,
+    clipboard_focused: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
 }
 
 enum Command {
     Input(Vec<FastPathInputEvent>),
     Resize([u16; 2]),
+    Paste(Zeroizing<String>),
 }
 
 impl Session {
@@ -79,10 +95,18 @@ impl Session {
         let (cancel, mut cancellation) = watch::channel(false);
         let cancelled = Arc::new(AtomicBool::new(false));
         let frame = Arc::new(Mutex::new(None));
+        let cursor = Arc::new(Mutex::new(None));
+        let clipboard_focused = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
         let output = Output {
             events,
             frame: Arc::clone(&frame),
             ctx,
+            cursor: Arc::clone(&cursor),
+            established: Mutex::new(None),
+            accepted_pin: Mutex::new(None),
+            clipboard_focused: Arc::clone(&clipboard_focused),
+            ready: Arc::clone(&ready),
         };
         let callback_cancelled = Arc::clone(&cancelled);
         std::thread::Builder::new().name("rdper-session".into()).spawn(move || {
@@ -92,7 +116,7 @@ impl Session {
                     tokio::select! {
                         biased;
                         _ = cancellation.changed() => Ok(()),
-                        result = run(profile, password, endpoint, pinned, callback_cancelled, input_receiver, &output) => result,
+                        result = run_reconnecting(profile, password, endpoint, pinned, callback_cancelled, input_receiver, &output) => result,
                     }
                 }));
             output.send(Event::Closed(match result {
@@ -103,13 +127,19 @@ impl Session {
         Ok(Self {
             events: receiver,
             frame,
+            cursor,
             input,
             cancel,
             cancelled,
+            clipboard_focused,
+            ready,
         })
     }
 
     pub fn send(&self, events: Vec<FastPathInputEvent>) -> Result<()> {
+        if !self.ready.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         if !events.is_empty() {
             self.input
                 .try_send(Command::Input(events))
@@ -124,11 +154,29 @@ impl Session {
             .context("Could not queue desktop resize.")?;
         Ok(())
     }
+
+    pub fn clipboard_focus(&self, focused: bool) {
+        self.clipboard_focused.store(focused, Ordering::Relaxed);
+    }
+    pub fn paste(&self, text: String) -> Result<()> {
+        ensure!(
+            self.ready.load(Ordering::Relaxed),
+            "Wait for the connection before pasting."
+        );
+        ensure!(
+            text.len() <= crate::clipboard::TEXT_LIMIT && !text.contains('\0'),
+            "Clipboard text must be under 256 KiB and contain no NUL characters."
+        );
+        self.input
+            .try_send(Command::Paste(Zeroizing::new(text)))
+            .map_err(|_| anyhow::anyhow!("Could not queue clipboard paste."))
+    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        self.clipboard_focused.store(false, Ordering::Relaxed);
         let _ = self.cancel.send(true);
     }
 }
@@ -137,6 +185,11 @@ struct Output {
     events: mpsc::SyncSender<Event>,
     frame: Arc<Mutex<Option<Frame>>>,
     ctx: egui::Context,
+    cursor: Arc<Mutex<Option<RemoteCursor>>>,
+    established: Mutex<Option<Instant>>,
+    accepted_pin: Mutex<Option<String>>,
+    clipboard_focused: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
 }
 
 impl Output {
@@ -146,14 +199,82 @@ impl Output {
     }
 
     fn image(&self, image: &DecodedImage) {
+        self.image_region(image, Region::full(image.width(), image.height()));
+    }
+
+    fn image_region(&self, image: &DecodedImage, region: Region) {
         if let Ok(mut latest) = self.frame.lock() {
-            *latest = Some(Frame {
-                width: image.width(),
-                height: image.height(),
-                rgba: image.data().to_vec(),
-            });
+            *latest = Some(Frame::capture(image, region, latest.as_ref()));
         }
         self.ctx.request_repaint();
+    }
+
+    fn cursor(&self, cursor: RemoteCursor) {
+        if let Ok(mut latest) = self.cursor.lock() {
+            *latest = Some(cursor);
+        }
+        self.ctx.request_repaint();
+    }
+}
+
+async fn run_reconnecting(
+    profile: Profile,
+    password: Zeroizing<String>,
+    endpoint: Endpoint,
+    mut pinned: Option<String>,
+    cancelled: Arc<AtomicBool>,
+    mut inputs: async_mpsc::Receiver<Command>,
+    output: &Output,
+) -> Result<()> {
+    let mut backoff = Backoff::default();
+    let mut established = false;
+    loop {
+        *output
+            .established
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Session state unavailable."))? = None;
+        let result = run(
+            profile.clone(),
+            password.clone(),
+            Endpoint {
+                host: endpoint.host.clone(),
+                port: endpoint.port,
+            },
+            pinned.clone(),
+            Arc::clone(&cancelled),
+            &mut inputs,
+            output,
+        )
+        .await;
+        output.ready.store(false, Ordering::Relaxed);
+        let connected_at = *output
+            .established
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Session state unavailable."))?;
+        let connected = connected_at.is_some();
+        established |= connected;
+        let Err(error) = result else {
+            return result;
+        };
+        let stable_for = connected_at.map_or(Duration::ZERO, |at| at.elapsed());
+        let Some((attempt, delay)) = profile
+            .auto_reconnect
+            .then(|| backoff.next(established, stable_for, &error))
+            .flatten()
+        else {
+            return Err(error);
+        };
+        output.send(Event::Reconnecting {
+            attempt,
+            delay: delay.as_secs(),
+        });
+        if let Some(pin) = output.accepted_pin.lock().ok().and_then(|pin| pin.clone()) {
+            pinned = Some(pin);
+        }
+        output.cursor(RemoteCursor::Default);
+        while inputs.try_recv().is_ok() {} // Never replay input into a new session.
+        tokio::time::sleep(delay).await;
+        while inputs.try_recv().is_ok() {}
     }
 }
 
@@ -163,7 +284,7 @@ async fn run(
     endpoint: Endpoint,
     pinned: Option<String>,
     cancelled: Arc<AtomicBool>,
-    mut inputs: async_mpsc::Receiver<Command>,
+    inputs: &mut async_mpsc::Receiver<Command>,
     output: &Output,
 ) -> Result<()> {
     output.send(Event::Status("Connecting to server…"));
@@ -172,8 +293,10 @@ async fn run(
         TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
     )
     .await
-    .context("The server did not respond within 15 seconds.")?
-    .context("Could not reach the server. Check the address, port, and network.")?;
+    .map_err(|_| TransportFailure("The server did not respond within 15 seconds."))?
+    .map_err(|_| {
+        TransportFailure("Could not reach the server. Check the address, port, and network.")
+    })?;
     tcp.set_nodelay(true)?;
     let mut connector =
         connector::ClientConnector::new(build_config(&profile, password), tcp.local_addr()?)
@@ -183,6 +306,12 @@ async fn run(
                     .with_dynamic_channel(crate::display_channel::BoundedDisplay::new()),
             );
     connector.static_channels.set_max_message_size(1024 * 1024);
+    let (clipboard_tx, mut clipboard_rx) = async_mpsc::channel(16);
+    if profile.share_clipboard {
+        connector = connector.with_static_channel(ironrdp::cliprdr::CliprdrClient::new(Box::new(
+            crate::clipboard::Backend::new(clipboard_tx, Arc::clone(&output.clipboard_focused)),
+        )));
+    }
     let mut framed = TokioFramed::new(tcp);
     let upgrade = timeout(
         Duration::from_secs(20),
@@ -241,6 +370,9 @@ async fn run(
         .peer_certificates()
         .and_then(|chain| chain.first())
         .context("The server certificate is missing.")?;
+    if let Ok(mut pin) = output.accepted_pin.lock() {
+        *pin = Some(fingerprint(cert.as_ref()));
+    }
     let cert =
         x509_cert::Certificate::from_der(cert.as_ref()).context("Invalid server certificate.")?;
     let public_key = cert
@@ -284,19 +416,29 @@ async fn run(
         pointer_software_rendering: result.pointer_software_rendering,
     }
     .build();
+    while inputs.try_recv().is_ok() {}
+    output.ready.store(true, Ordering::Relaxed);
     output.send(Event::Connected);
+    if let Ok(mut established) = output.established.lock() {
+        *established = Some(Instant::now());
+    }
+    output.cursor(RemoteCursor::Default);
     output.image(&image);
-    let mut dirty = false;
+    let mut dirty: Option<Region> = None;
     let mut resize_ready = false;
     let mut resize_broken = false;
     let mut pending_resize: Option<([u16; 2], Instant)> = None;
     let mut resizing: Option<Instant> = None;
+    let mut clipboard_open = profile.share_clipboard;
+    let mut paste_deadline: Option<Instant> = None;
+    let mut paste_failed = false;
+    let mut shortcuts = crate::input::ShortcutState::default();
     let mut repaint = tokio::time::interval(Duration::from_millis(33));
     repaint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let outputs = tokio::select! {
             input = inputs.recv() => match input {
-                Some(Command::Input(input)) => stage.process_fastpath_input(&mut image, &input)?,
+                Some(Command::Input(input)) => {shortcuts.observe(&input);stage.process_fastpath_input(&mut image, &input)?},
                 Some(Command::Resize(size)) => {
                     // Servers can ignore a no-op resize without reactivating.
                     // Do not start an acknowledgement timeout for that case.
@@ -307,25 +449,83 @@ async fn run(
                     };
                     Vec::new()
                 },
+                Some(Command::Paste(text)) => {
+                    if paste_failed {output.send(Event::Notice("Clipboard paste timed out. Reconnect to try again."));continue;}
+                    if let Some(client)=stage.get_svc_processor_mut::<ironrdp::cliprdr::CliprdrClient>() {
+                        if client.is_ready() && client.downcast_backend_mut::<crate::clipboard::Backend>().is_some_and(|backend|backend.offer(text.to_string())) {
+                            paste_deadline=Some(Instant::now()+Duration::from_secs(5));
+                            let messages=client.initiate_copy(&crate::clipboard::formats())?;
+                            vec![ActiveStageOutput::ResponseFrame(stage.process_svc_processor_messages(messages)?) ]
+                        } else {output.send(Event::Notice("Clipboard unavailable or previous paste is still pending."));Vec::new()}
+                    } else {output.send(Event::Notice("Server clipboard unavailable. Disable sharing to paste as text."));Vec::new()}
+                },
                 None => return Ok(()),
             },
             pdu = framed.read_pdu() => {
-                let (action, payload) = pdu.context("The remote connection was lost.")?;
+                let (action, payload) = pdu.map_err(|_|TransportFailure("The remote connection was lost."))?;
                 stage.process(&mut image, action, &payload, framed.last_read_at())?
             },
-            _ = repaint.tick(), if dirty || pending_resize.is_some() || resizing.is_some() => {
-                if dirty { output.image(&image); dirty = false; }
+            action=clipboard_rx.recv(), if clipboard_open => {
+                use crate::clipboard::Action;
+                use ironrdp::cliprdr::{CliprdrClient,pdu::ClipboardFormatId};
+                match action {
+                    Some(Action::PasteReady) if !paste_failed && paste_deadline.is_some_and(|deadline|Instant::now()<deadline) && output.clipboard_focused.load(Ordering::Relaxed) => {
+                        paste_deadline=None;
+                        let events=shortcuts.paste();
+                        stage.process_fastpath_input(&mut image,&events)?
+                    },
+                    Some(Action::RemoteText(text)) => {if output.clipboard_focused.load(Ordering::Relaxed) {output.send(Event::Clipboard(text));} Vec::new()},
+                    Some(Action::PasteRejected)=>{paste_deadline=None;output.send(Event::Notice("Remote clipboard rejected the paste."));Vec::new()},
+                    Some(action) => {
+                        let client=stage.get_svc_processor_mut::<CliprdrClient>().context("Clipboard channel unavailable.")?;
+                        let messages=match action {
+                            Action::OfferEmpty=>client.initiate_copy(&[])?,
+                            Action::RequestRemote=>client.initiate_paste(ClipboardFormatId::CF_UNICODETEXT)?,
+                            Action::SendData(format)=>client.submit_format_data(crate::clipboard::response(client,format))?,
+                            _=>continue,
+                        };
+                        vec![ActiveStageOutput::ResponseFrame(stage.process_svc_processor_messages(messages)?) ]
+                    },
+                    None=>{clipboard_open=false;Vec::new()},
+                }
+            },
+            _ = repaint.tick(), if dirty.is_some() || pending_resize.is_some() || resizing.is_some() || paste_deadline.is_some() => {
+                if let Some(region)=dirty.take() { output.image_region(&image,region); }
                 Vec::new()
             },
         };
+        if paste_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            paste_deadline = None;
+            paste_failed = true;
+            output.send(Event::Notice(
+                "Clipboard paste timed out. Reconnect to try again.",
+            ));
+        }
         for item in outputs {
             match item {
                 ActiveStageOutput::ResponseFrame(bytes) => {
                     timeout(Duration::from_secs(15), framed.write_all(&bytes))
                         .await
-                        .context("The server stopped reading data.")??;
+                        .map_err(|_| TransportFailure("The server stopped reading data."))?
+                        .map_err(|_| TransportFailure("The remote connection was lost."))?;
                 }
-                ActiveStageOutput::GraphicsUpdate(_) => dirty = true,
+                ActiveStageOutput::GraphicsUpdate(rect) => {
+                    if let Some(region) = Region::from_rdp(rect, image.width(), image.height()) {
+                        dirty = Some(dirty.map_or(region, |previous| previous.union(region)));
+                    }
+                }
+                ActiveStageOutput::PointerDefault => output.cursor(RemoteCursor::Default),
+                ActiveStageOutput::PointerHidden => output.cursor(RemoteCursor::Hidden),
+                ActiveStageOutput::PointerBitmap(pointer) => {
+                    ensure!(
+                        pointer.width <= 512
+                            && pointer.height <= 512
+                            && pointer.bitmap_data.len()
+                                == usize::from(pointer.width) * usize::from(pointer.height) * 4,
+                        "Unsupported remote cursor size."
+                    );
+                    output.cursor(RemoteCursor::Bitmap(pointer));
+                }
                 ActiveStageOutput::Terminate(reason) => {
                     bail!("The server ended the session: {reason:?}")
                 }
@@ -375,7 +575,7 @@ async fn run(
                     })
                     .await
                     .context("The server did not finish updating the desktop.")??;
-                    dirty = true;
+                    dirty = Some(Region::full(image.width(), image.height()));
                     resizing = None;
                     output.send(Event::Connected);
                 }
@@ -464,7 +664,7 @@ fn build_config(profile: &Profile, password: Zeroizing<String>) -> connector::Co
         enable_standard_rdp_security: false,
         keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
-        keyboard_layout: 0x0409,
+        keyboard_layout: profile.keyboard_layout.id(),
         keyboard_functional_keys_count: 12,
         connection_type: ConnectionType::Lan,
         ime_file_name: String::new(),
@@ -485,7 +685,7 @@ fn build_config(profile: &Profile, password: Zeroizing<String>) -> connector::Co
         } else {
             MajorPlatformType::UNIX
         },
-        enable_server_pointer: false,
+        enable_server_pointer: true,
         request_data: None,
         autologon: true,
         enable_audio_playback: false,
@@ -497,7 +697,7 @@ fn build_config(profile: &Profile, password: Zeroizing<String>) -> connector::Co
         support_dyn_vc_gfx_protocol: false,
         rdp_version: RdpVersion::V5_PLUS,
         performance_flags: PerformanceFlags::default(),
-        desktop_scale_factor: 0,
+        desktop_scale_factor: profile.remote_scale,
         desktop_physical_size: None,
         desktop_orientation: None,
         device_scale_factor: None,

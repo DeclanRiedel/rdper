@@ -32,7 +32,33 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
+      - name: Real Windows RDP server
+        if: runner.os == 'Windows'
+        run: ./scripts/windows-interop.ps1
       - run: cargo build --locked --release
+
+  xrdp:
+    name: xrdp interoperability
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev xrdp tigervnc-standalone-server tigervnc-tools x11-xserver-utils
+      - run: sudo systemctl stop xrdp xrdp-sesman
+      - run: cargo test --locked --no-run --message-format=json > test-artifacts.json
+      - name: Private xrdp desktop
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          artifacts = [json.loads(line) for line in pathlib.Path('test-artifacts.json').read_text().splitlines() if line.startswith('{')]
+          binary = next(item['executable'] for item in artifacts if item.get('reason') == 'compiler-artifact' and item.get('profile', {}).get('test') and item.get('executable') and item['target']['name'] == 'rdper')
+          namespace = pathlib.Path('/proc/self/ns/net').stat().st_ino
+          subprocess.run(['sudo', 'unshare', '--net', '--pid', '--fork', '--mount-proc', 'python3', 'scripts/xrdp-interop.py', '--test', binary, '--host-netns', str(namespace)], check=True)
+          PY
 
   nix:
     name: Nix package

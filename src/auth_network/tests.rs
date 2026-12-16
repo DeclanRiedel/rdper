@@ -131,6 +131,9 @@ async fn https_fixture(response: Vec<u8>) -> (AuthNetwork, String, tokio::task::
             assert!(request.len() < 16 * 1024);
         }
         let _ = stream.write_all(&response).await;
+        // Complete TLS shutdown before dropping the socket. On Windows a
+        // dropped stream can reset the connection and discard unread records.
+        let _ = stream.shutdown().await;
     });
     (network, url, task)
 }
@@ -159,6 +162,22 @@ async fn https_reply_limits_cover_content_length_and_chunked_bodies() {
         assert!(error.to_string().contains("size limit"), "{error}");
         task.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn complete_https_reply_survives_fixture_shutdown() {
+    let (mut network, url, task) = https_fixture(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_vec(),
+    )
+    .await;
+    assert_eq!(
+        network
+            .request(&request(NetworkProtocol::Https, url))
+            .await
+            .unwrap(),
+        b"hello"
+    );
+    task.await.unwrap();
 }
 
 #[tokio::test]

@@ -2312,6 +2312,7 @@ version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72e0d40650a6e752e33f84d5793961df1f32aaaf3be104b49c7584cf08f8281d"
 dependencies = [
+ "ironrdp-cliprdr",
  "ironrdp-connector",
  "ironrdp-core",
  "ironrdp-displaycontrol",

@@ -41,6 +41,10 @@ pub struct Profile {
     pub remember_password: bool,
     pub display_mode: DisplayMode,
     pub zoom_percent: u16,
+    pub keyboard_layout: KeyboardLayout,
+    pub auto_reconnect: bool,
+    pub share_clipboard: bool,
+    pub remote_scale: u32,
 }
 
 impl Default for Profile {
@@ -57,6 +61,10 @@ impl Default for Profile {
             remember_password: true,
             display_mode: DisplayMode::default(),
             zoom_percent: 100,
+            keyboard_layout: KeyboardLayout::default(),
+            auto_reconnect: true,
+            share_clipboard: false,
+            remote_scale: 100,
         }
     }
 }
@@ -83,6 +91,13 @@ pub fn normalized_size(width: u16, height: u16) -> [u16; 2] {
 }
 
 impl Profile {
+    pub fn duplicate(&self) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: format!("{} copy", self.title()),
+            ..self.clone()
+        }
+    }
     pub fn title(&self) -> &str {
         if self.name.trim().is_empty() {
             &self.address
@@ -92,12 +107,58 @@ impl Profile {
     }
 
     pub fn validate(&self) -> Result<Endpoint> {
+        ensure!(
+            [100, 150, 200].contains(&self.remote_scale),
+            "Remote scale must be 100%, 150%, or 200%."
+        );
         ensure!(!self.username.trim().is_empty(), "Enter a username.");
         ensure!(
             (640..=3840).contains(&self.width) && (480..=2160).contains(&self.height),
             "Desktop size must be between 640 × 480 and 3840 × 2160."
         );
         Endpoint::parse(&self.address)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeyboardLayout {
+    #[default]
+    Us,
+    Uk,
+    German,
+    French,
+    Spanish,
+    Dvorak,
+}
+
+impl KeyboardLayout {
+    pub const ALL: [Self; 6] = [
+        Self::Us,
+        Self::Uk,
+        Self::German,
+        Self::French,
+        Self::Spanish,
+        Self::Dvorak,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Us => "English (US)",
+            Self::Uk => "English (UK)",
+            Self::German => "German",
+            Self::French => "French",
+            Self::Spanish => "Spanish",
+            Self::Dvorak => "US Dvorak",
+        }
+    }
+    pub fn id(self) -> u32 {
+        match self {
+            Self::Us => 0x0409,
+            Self::Uk => 0x0809,
+            Self::German => 0x0407,
+            Self::French => 0x040c,
+            Self::Spanish => 0x040a,
+            Self::Dvorak => 0x0001_0409,
+        }
     }
 }
 
@@ -209,12 +270,17 @@ impl Store {
     }
 
     pub fn save(&self, settings: &Settings) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(settings)?;
+        ensure!(
+            bytes.len() <= 4 * 1024 * 1024,
+            "Connections exceed the 4 MiB storage limit."
+        );
         let parent = self.path.parent().context("Invalid configuration path.")?;
         std::fs::create_dir_all(parent)?;
         // Write beside the destination, then atomically replace it. A failed save
         // must never truncate the last good set of connections.
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(&serde_json::to_vec_pretty(settings)?)?;
+        file.write_all(&bytes)?;
         file.as_file().sync_all()?;
         file.persist(&self.path)
             .context("Could not save connections.")?;

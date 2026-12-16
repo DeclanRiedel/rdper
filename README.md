@@ -47,7 +47,13 @@ cargo run --locked
 
 Addresses can be hostnames, IPv4 addresses, or IPv6 addresses. Port defaults to 3389. Examples: `server.example`, `10.0.0.8:3390`, `[2001:db8::1]:3389`.
 
-**Options** contains domain, security, display mode, and desktop resolution. While connected, open the resolution control in the toolbar to choose fit to window, actual size with 50–200% zoom, or automatic remote resizing. Presets and custom dimensions can change the remote resolution without disconnecting when the server supports the RDP Display Control channel. A reconnect action is available for other servers. Display preferences are saved per contact. The menu icon hides the sidebar; the active contact has a solid midnight-green background.
+**Options** contains domain, security, display mode, and desktop resolution. While connected, open the resolution control in the toolbar to choose fit to window, actual size with 50–200% zoom, or automatic remote resizing. Presets and custom dimensions can change the remote resolution without disconnecting when the server supports the RDP Display Control channel. A reconnect action is available for other servers. Display preferences are saved per contact. The menu icon hides the sidebar; the active contact has a solid midnight-green background. Double-click a contact or press Enter in search to connect. Ctrl+K (Cmd+K on macOS, after releasing the remote keyboard with F8) focuses search; Up/Down selects matches. Right-click a contact to duplicate it. The contacts menu imports Remmina files or a folder; dropping `.remmina` files onto rdper also imports them. Imports skip duplicates and never copy passwords, certificate trust, or plaintext RDP settings. SSH-tunnel profiles require a separately configured tunnel.
+
+Options also provides server keyboard layouts (US, UK, German, French, Spanish, Dvorak), 100/150/200% remote UI scaling, automatic reconnect, and optional text clipboard sharing. macOS Command shortcuts map to remote Ctrl; the keyboard menu sends Ctrl+Alt+Del, Alt+Tab, or Windows/Super explicitly. Ctrl+Alt+Enter toggles fullscreen. Actual-size mode uses nearest-neighbor rendering; fit mode uses smooth scaling. Server cursors are drawn within the remote desktop, without moving the local pointer.
+
+After a previously established connection drops, automatic reconnect makes at most three attempts with 1/2/4-second delays; a stable 30-second session resets that budget. Cancel stops retries. Authentication, certificate, protocol, logout, and server termination failures stop retries. Pending input is discarded and the verified certificate remains pinned in memory across retries. Reconnection starts a fresh RDP connection; session restoration depends on server policy.
+
+**Share text clipboard** is off by default. When enabled, local paste offers plain text over RDP and sends Ctrl+V only after server acceptance. Remote copies update the local clipboard while the remote keyboard is captured. Releasing capture or losing focus blocks exchange. Text is limited to 256 KiB; files, HTML, images, and background clipboard monitoring are excluded. Without sharing, local paste is still typed as Unicode text.
 
 New contacts default to **NLA required**. Select **TLS (for xrdp)** only for servers that do not offer NLA; **Allow TLS fallback** explicitly permits either mode. TLS 1.2 or 1.3 is required and unencrypted standard RDP security is disabled. A changed remembered certificate always needs approval, even if the replacement has a valid CA chain.
 
@@ -55,22 +61,33 @@ Windows servers need Remote Desktop enabled and an account allowed to log in. Li
 
 ## What's included
 
-- Searchable saved connections with create, edit, and delete.
+- Searchable saved connections with keyboard access, create, edit, duplicate, delete, and Remmina import.
 - One embedded desktop session at a time.
 - TLS and CredSSP/NLA authentication, including an optional domain.
 - System certificate validation and explicit certificate exceptions.
 - Keyboard input, Unicode text, mouse buttons, dragging, and scrolling.
-- Local paste delivered as typed text, including newlines and tabs.
+- Local paste as typed text, or opt-in bidirectional plain-text clipboard exchange.
 - Fit, zoom, live remote resolution changes, automatic resizing, and fullscreen.
-- Connection timeouts, cancellation, and visible failure messages.
+- Connection timeouts, cancellation, bounded network reconnects, and visible failure messages.
+- Coalesced partial framebuffer updates and remote cursor shapes.
 - Atomic profile writes; unreadable configuration files are preserved and saving is disabled.
 - Password saving through Linux Secret Service, macOS Keychain, or Windows Credential Manager.
 
 ## Current limits
 
-This is an initial client, not full Remmina feature parity. Audio, clipboard synchronization, file/drive redirection, RD Gateway, SSH tunnels, multi-monitor sessions, tabs, custom server cursors, and H.264 graphics are not implemented. Copying in the remote desktop does not update the local clipboard. F8 is reserved locally. Text uses Unicode input; shortcut scan codes use a US PC keyboard mapping. Servers must support fast-path input and Unicode keyboard events.
+This is an initial client, not full Remmina feature parity. Audio, rich clipboard/file redirection, RD Gateway, SSH tunnels, multi-monitor sessions, tabs, and H.264 graphics are not implemented. F8 and Ctrl+Alt+Enter are reserved locally. Text uses Unicode input; select the matching remote keyboard layout for physical shortcut scan codes. Servers must support fast-path input and Unicode keyboard events.
 
-Linux is the locally validated platform. CI is configured to build and test Linux, Windows, and macOS; those CI runs require pushing the repository to GitHub. Real Windows/xrdp interoperability still needs validation against your servers.
+CI builds/tests Linux, Windows, and macOS. Separate opt-in probes check native Windows RDP on a disposable Windows runner and xrdp backed by a private Xvnc display in a network namespace. These lab fixtures do not cover every Windows policy, real-domain Kerberos, Linux desktop environment, or hardware setup.
+
+## Packages
+
+The **Packages** GitHub Actions workflow produces versioned Linux `.deb`/`.tar.gz`, Windows `.zip`, and macOS `.dmg` artifacts with SHA-256 checksums. Manual runs build artifacts only. Pushing a tag matching `v<Cargo.toml version>` creates a draft GitHub release; publication remains manual. Linux archives target Ubuntu 22.04 or newer compatible systems. Windows builds use MSVC. macOS artifacts use the runner's native architecture and an ad-hoc signature; Developer ID signing and notarization require release credentials and are not configured.
+
+- Linux: install the `.deb` with your package manager, or extract the archive and run `sh install.sh` for a per-user desktop/Fuzzel entry. An optional prefix is supported.
+- Windows: extract the archive and run `install.ps1` in PowerShell to install under LocalAppData and add a Start menu shortcut. The executable also runs portably.
+- macOS: open the DMG and drag rdper to Applications.
+
+Local packaging: `cargo build --locked --release`, then `python3 scripts/package.py`. Packages include the application, documentation, icon license, and local dependency-patch licenses. Build/test success does not substitute for platform distribution signing or a security review.
 
 ## Storage
 
@@ -111,7 +128,14 @@ Source layout:
 - `src/display_channel.rs`: display-control message limits.
 - `src/hardening.rs`: process dump protection.
 - `src/input.rs`: keyboard and pointer translation, including focus release.
+- `src/import.rs`: bounded, metadata-only Remmina import.
+- `src/reconnect.rs`: network-only retry policy.
+- `src/framebuffer.rs`: coalesced damaged-region snapshots.
+- `src/clipboard.rs`: opt-in bounded plain-text RDP clipboard.
+- `scripts/`: native packaging and disposable real-server fixtures.
 - `src/session/tests.rs`: headless protocol integration tests.
+
+To probe a disposable server yourself, set `RDPER_INTEROP_CONFIG` to a private JSON file containing `address`, `username`, `password`, `domain` (optional), `security` (`Nla` or `Tls`), and the server's independently verified colon-separated SHA-256 `fingerprint`. Run `cargo test --locked session::interop::real_server_interoperability -- --ignored --exact`. The probe signs in and checks decoded graphics, sends no input, and does not open a window. Use disposable accounts and remove the credentials file afterward. The fixture scripts create and remove their own credentials; they never use production contacts or the OS vault.
 
 ## License
 

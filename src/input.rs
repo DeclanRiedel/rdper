@@ -4,6 +4,61 @@ use ironrdp::{
     pdu::input::fast_path::FastPathInputEvent,
 };
 
+/// Preserve held modifiers around the clipboard channel's delayed Ctrl+V.
+#[derive(Default)]
+pub struct ShortcutState(std::collections::BTreeMap<u16, FastPathInputEvent>);
+impl ShortcutState {
+    pub fn observe(&mut self, events: &[FastPathInputEvent]) {
+        use ironrdp::pdu::input::fast_path::KeyboardFlags;
+        for event in events {
+            if let FastPathInputEvent::KeyboardEvent(flags, code) = event {
+                if !matches!(code, 0x1d | 0x38 | 0x2a | 0x36 | 0x5b | 0x5c) {
+                    continue;
+                }
+                let key = u16::from(*code)
+                    | if flags.contains(KeyboardFlags::EXTENDED) {
+                        0xe000
+                    } else {
+                        0
+                    };
+                if flags.contains(KeyboardFlags::RELEASE) {
+                    self.0.remove(&key);
+                } else {
+                    self.0.insert(key, *event);
+                }
+            }
+        }
+    }
+    pub fn paste(&self) -> Vec<FastPathInputEvent> {
+        use ironrdp::pdu::input::fast_path::KeyboardFlags;
+        let mut events: Vec<_> = self
+            .0
+            .values()
+            .filter_map(|event| {
+                if let FastPathInputEvent::KeyboardEvent(flags, code) = event {
+                    Some(FastPathInputEvent::KeyboardEvent(
+                        *flags | KeyboardFlags::RELEASE,
+                        *code,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        events.extend(
+            [
+                (KeyboardFlags::empty(), 0x1d),
+                (KeyboardFlags::empty(), 0x2f),
+                (KeyboardFlags::RELEASE, 0x2f),
+                (KeyboardFlags::RELEASE, 0x1d),
+            ]
+            .map(|(flags, code)| FastPathInputEvent::KeyboardEvent(flags, code)),
+        );
+        events.extend(self.0.values().copied());
+        events
+    }
+}
+
 #[derive(Default)]
 pub struct Input {
     database: Database,
@@ -127,17 +182,20 @@ impl Input {
     }
 
     pub fn ctrl_alt_delete(&mut self) -> Vec<FastPathInputEvent> {
+        self.shortcut(&[0x1d, 0x38, 0xe053])
+    }
+
+    pub fn shortcut(&mut self, codes: &[u16]) -> Vec<FastPathInputEvent> {
         let mut events = self.release();
-        events.extend(self.database.apply(chord(&[0x1d, 0x38, 0xe053])));
+        events.extend(self.database.apply(chord(codes)));
         events
     }
 
     fn modifiers(&self, modifiers: Modifiers, operations: &mut Vec<Operation>) {
         for (pressed, code) in [
-            (modifiers.ctrl, 0x1d),
+            (modifiers.ctrl || modifiers.mac_cmd, 0x1d),
             (modifiers.alt, 0x38),
             (modifiers.shift, 0x2a),
-            (modifiers.mac_cmd, 0xe05b),
         ] {
             let code = Scancode::from_u16(code);
             // Database::apply repeats a keydown. Compare with the pending state
@@ -329,6 +387,52 @@ fn scancode(key: Key) -> Option<Scancode> {
 mod tests {
     use super::*;
     use ironrdp::pdu::input::fast_path::KeyboardFlags;
+
+    #[test]
+    fn delayed_clipboard_paste_restores_held_modifiers() {
+        let mut state = ShortcutState::default();
+        state.observe(&[
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1d),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x2a),
+        ]);
+        let events = state.paste();
+        assert_eq!(events.len(), 8);
+        assert!(
+            matches!(events[0],FastPathInputEvent::KeyboardEvent(flags,0x1d) if flags.contains(KeyboardFlags::RELEASE))
+        );
+        assert!(
+            matches!(events[7],FastPathInputEvent::KeyboardEvent(flags,0x2a) if flags.is_empty())
+        );
+    }
+
+    #[test]
+    fn mac_command_shortcuts_use_control_and_layout_shortcuts_keep_physical_keys() {
+        let mut input = Input::default();
+        let modifiers = Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let events = input.translate(
+            &[Event::Key {
+                key: Key::Z,
+                physical_key: Some(Key::Y),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            modifiers,
+            Rect::EVERYTHING,
+            [640, 480],
+        );
+        assert!(events.iter().any(|event|matches!(event,FastPathInputEvent::KeyboardEvent(flags,0x1d) if flags.is_empty())));
+        assert!(events.iter().any(|event|matches!(event,FastPathInputEvent::KeyboardEvent(flags,0x15) if flags.is_empty())));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, FastPathInputEvent::KeyboardEvent(_, 0x5b)))
+        );
+    }
 
     #[test]
     fn pointer_mapping_accounts_for_fit_and_clamps_edges() {

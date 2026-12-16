@@ -18,7 +18,10 @@ struct Display {
     size: Arc<Mutex<DesktopSize>>,
     changes: tokio::sync::broadcast::Sender<DesktopSize>,
 }
-struct Updates(tokio::sync::broadcast::Receiver<DesktopSize>);
+struct Updates {
+    changes: tokio::sync::broadcast::Receiver<DesktopSize>,
+    pointer_sent: bool,
+}
 
 #[async_trait::async_trait]
 impl RdpServerDisplay for Display {
@@ -29,7 +32,10 @@ impl RdpServerDisplay for Display {
         &mut self,
         _: DisplayContext,
     ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        Ok(Box::new(Updates(self.changes.subscribe())))
+        Ok(Box::new(Updates {
+            changes: self.changes.subscribe(),
+            pointer_sent: false,
+        }))
     }
     fn request_layout(
         &mut self,
@@ -48,8 +54,21 @@ impl RdpServerDisplay for Display {
 #[async_trait::async_trait]
 impl RdpServerDisplayUpdates for Updates {
     async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
+        if !self.pointer_sent {
+            self.pointer_sent = true;
+            return Ok(Some(DisplayUpdate::RGBAPointer(
+                ironrdp_server::RGBAPointer {
+                    cache_index: 0,
+                    width: 2,
+                    height: 2,
+                    hot_x: 1,
+                    hot_y: 1,
+                    data: [255, 255, 255, 255].repeat(4),
+                },
+            )));
+        }
         tokio::select! {
-            Ok(size) = self.0.recv() => return Ok(Some(DisplayUpdate::Resize(size))),
+            Ok(size) = self.changes.recv() => return Ok(Some(DisplayUpdate::Resize(size))),
             _ = tokio::time::sleep(Duration::from_millis(30)) => {},
         }
         Ok(Some(DisplayUpdate::Bitmap(BitmapUpdate {
@@ -186,6 +205,43 @@ async fn nla_required_never_downgrades_to_a_tls_only_server() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn dropped_transport_reconnects_with_same_identity_and_can_be_cancelled() {
+    tokio::task::LocalSet::new().run_until(async {
+        let inputs=Arc::new(AtomicUsize::new(0));
+        let (mut server,_identity,certificate)=server(true,inputs.clone());
+        let handle=server.handle().clone();
+        let task=tokio::task::spawn_local(async move{server.run().await});
+        let upstream=timeout(Duration::from_secs(3),handle.local_addr()).await.unwrap().unwrap().unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address=listener.local_addr().unwrap();
+        let (drop_tx,mut drop_rx)=async_mpsc::channel(2);
+        let accepts=Arc::new(AtomicUsize::new(0));let seen=accepts.clone();
+        let relay=tokio::task::spawn_local(async move {
+            loop {
+                let (mut downstream,_)=listener.accept().await.unwrap();
+                let mut upstream=TcpStream::connect(upstream).await.unwrap();
+                seen.fetch_add(1,Ordering::Relaxed);
+                tokio::select! {_=tokio::io::copy_bidirectional(&mut downstream,&mut upstream)=>{},_=drop_rx.recv()=>{}}
+            }
+        });
+        let session=Session::start(Profile{address:address.to_string(),username:"alice".into(),width:640,height:480,..Profile::default()},Zeroizing::new("test-password".into()),Some(fingerprint(&certificate)),egui::Context::default()).unwrap();
+        for cycle in 0..2 {
+            loop {match next_event(&session.events).await {Event::Connected=>break,Event::Closed(reason)=>panic!("reconnect failed: {reason}"),Event::Certificate(_)=>panic!("unchanged identity prompted again"),_=>{}}}
+            assert_eq!(accepts.load(Ordering::Relaxed),cycle+1);
+            assert_eq!(inputs.load(Ordering::Relaxed),0,"old input replayed into replacement session");
+            drop_tx.send(()).await.unwrap();
+            loop {match next_event(&session.events).await {Event::Reconnecting{attempt,delay}=>{assert_eq!(attempt,cycle as u8+1);assert_eq!(delay,1<<cycle);break;},Event::Closed(reason)=>panic!("network loss not retried: {reason}"),_=>{}}}
+            session.send(vec![FastPathInputEvent::UnicodeKeyboardEvent(ironrdp::pdu::input::fast_path::KeyboardFlags::empty(),120)]).unwrap();
+        }
+        session.cancel.send(true).unwrap();
+        loop {if matches!(next_event(&session.events).await,Event::Closed(_)) {break;}}
+        drop(session);
+        assert_eq!(accepts.load(Ordering::Relaxed),2);
+        relay.abort();task.abort();let _=relay.await;let _=task.await;
+    }).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn tls_and_nla_connections_render_pixels_and_deliver_input() {
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -236,7 +292,11 @@ async fn tls_and_nla_connections_render_pixels_and_deliver_input() {
                             break;
                         }
                         Event::Closed(reason) => panic!("connection failed (NLA {nla}): {reason}"),
-                        Event::Status(_) | Event::ResizeReady(_) | Event::ResizeFailed(_) => {}
+                        Event::Status(_)
+                        | Event::ResizeReady(_)
+                        | Event::ResizeFailed(_)
+                        | Event::Reconnecting { .. }
+                        | Event::Clipboard(_) | Event::Notice(_) => {}
                     }
                 }
                 timeout(Duration::from_secs(5), async {
@@ -252,6 +312,19 @@ async fn tls_and_nla_connections_render_pixels_and_deliver_input() {
                 })
                 .await
                 .expect("decoded server pixels");
+                // Simulate the GUI consuming updates; the next bitmap must be
+                // delivered as a patch, while custom cursor pixels stay separate.
+                session.frame.lock().unwrap().take();
+                timeout(Duration::from_secs(3),async {
+                    loop {
+                        let patch=session.frame.lock().unwrap().take();
+                        if let Some(frame)=patch && frame.region.width==32 && frame.region.height==32 {
+                            assert_eq!(frame.rgba.len(),32*32*4);break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.expect("incremental framebuffer update");
+                assert!(matches!(session.cursor.lock().unwrap().as_ref(),Some(RemoteCursor::Bitmap(pointer)) if pointer.hotspot_x==1 && pointer.width==2));
                 let mut keyboard = Database::new();
                 session
                     .send(
@@ -350,7 +423,12 @@ async fn rejected_certificate_prevents_sign_in() {
                         assert!(rejected);
                         break;
                     }
-                    Event::Status(_) | Event::ResizeReady(_) | Event::ResizeFailed(_) => {}
+                    Event::Status(_)
+                    | Event::ResizeReady(_)
+                    | Event::ResizeFailed(_)
+                    | Event::Reconnecting { .. }
+                    | Event::Clipboard(_)
+                    | Event::Notice(_) => {}
                 }
             }
             drop(session);
@@ -387,7 +465,12 @@ async fn dropping_session_cancels_pending_certificate_prompt() {
             let pending_prompt = loop {
                 match next_event(&session.events).await {
                     Event::Certificate(challenge) => break challenge,
-                    Event::Status(_) | Event::ResizeReady(_) | Event::ResizeFailed(_) => {}
+                    Event::Status(_)
+                    | Event::ResizeReady(_)
+                    | Event::ResizeFailed(_)
+                    | Event::Reconnecting { .. }
+                    | Event::Clipboard(_)
+                    | Event::Notice(_) => {}
                     _ => panic!("expected certificate approval before connecting"),
                 }
             };

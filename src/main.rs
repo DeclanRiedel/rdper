@@ -2,12 +2,16 @@
 
 mod app;
 mod auth_network;
+mod clipboard;
 mod config;
 mod credentials;
 mod display_channel;
+mod framebuffer;
 mod hardening;
 mod icons;
+mod import;
 mod input;
+mod reconnect;
 mod session;
 mod tls;
 

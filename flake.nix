@@ -55,6 +55,13 @@
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.makeWrapper ];
             buildInputs = runtimeLibs pkgs;
             dontUseCmakeConfigure = true;
+            # Build the locked AWS-LC source; nixpkgs' setup hook otherwise
+            # requests a system library that is not one of our build inputs.
+            AWS_LC_SYS_USE_SYSTEM = "0";
+            # cargoSetupHook sets this after environment initialization.
+            preBuild = ''
+              export AWS_LC_SYS_USE_SYSTEM=0
+            '';
             SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
             postInstall = ''
               install -Dm644 assets/icons/LICENSE.qlementine-icons $out/share/licenses/rdper/LICENSE.qlementine-icons
@@ -103,6 +110,7 @@
             ];
             buildInputs = runtimeLibs pkgs;
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (runtimeLibs pkgs);
+            AWS_LC_SYS_USE_SYSTEM = "0";
             SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
           };
         }
