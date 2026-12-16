@@ -10,11 +10,10 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
-import tomllib
 import zipfile
 
 repo = Path(__file__).resolve().parents[1]
-version = tomllib.loads((repo / "Cargo.toml").read_text())["package"]["version"]
+version = re.search(r'^version\s*=\s*"([^"]+)"', (repo / "Cargo.toml").read_text(), re.MULTILINE).group(1)
 tag = os.environ.get("GITHUB_REF_NAME", "")
 if os.environ.get("GITHUB_REF_TYPE") == "tag" and tag != f"v{version}":
     raise SystemExit("Release tag must match Cargo.toml version")
@@ -90,6 +89,10 @@ with tempfile.TemporaryDirectory(prefix="rdper-package-") as temporary:
 checksums = []
 for path in sorted(output.glob(f"{name}.*")):
     if path.suffix != ".sha256":
-        checksums.append(f"{hashlib.file_digest(path.open('rb'), 'sha256').hexdigest()}  {path.name}\n")
+        digest = hashlib.sha256()
+        with path.open('rb') as file:
+            for chunk in iter(lambda: file.read(1024 * 1024), b''):
+                digest.update(chunk)
+        checksums.append(f"{digest.hexdigest()}  {path.name}\n")
 (output / f"{name}.sha256").write_text("".join(checksums))
 print(f"Packaged {name} in {output}")

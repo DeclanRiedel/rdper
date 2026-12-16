@@ -6,6 +6,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+use zeroize::Zeroizing;
 
 const FILE_LIMIT: u64 = 64 * 1024;
 const CONTACT_LIMIT: usize = 1000;
@@ -47,7 +48,7 @@ pub fn read(path: &Path) -> Result<Vec<Profile>> {
     }
     let mut profiles = Vec::new();
     for file in files {
-        let mut bytes = Vec::new();
+        let mut bytes = Zeroizing::new(Vec::new());
         std::fs::File::open(&file)?
             .take(FILE_LIMIT + 1)
             .read_to_end(&mut bytes)?;

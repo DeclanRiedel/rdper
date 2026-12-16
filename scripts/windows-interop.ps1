@@ -12,7 +12,7 @@ $Rdp = Join-Path $Terminal 'WinStations\RDP-Tcp'
 $OldDeny = (Get-ItemProperty $Terminal).fDenyTSConnections
 $OldNla = (Get-ItemProperty $Rdp).UserAuthentication
 try {
-    New-NetFirewallRule -Name 'rdper-lab-private' -Direction Inbound -Action Block -Protocol TCP -LocalPort 3389 -RemoteAddress @('0.0.0.0-126.255.255.255','128.0.0.0-255.255.255.255','::/0') | Out-Null
+    New-NetFirewallRule -Name 'rdper-lab-private' -DisplayName 'rdper disposable lab' -Direction Inbound -Action Block -Protocol TCP -LocalPort 3389 -RemoteAddress @('0.0.0.0-126.255.255.255','128.0.0.0-255.255.255.255','::/0') | Out-Null
     New-LocalUser -Name $User -Password (ConvertTo-SecureString $Password -AsPlainText -Force) | Out-Null
     Add-LocalGroupMember -SID 'S-1-5-32-555' -Member $User
     Set-ItemProperty $Terminal -Name fDenyTSConnections -Value 0

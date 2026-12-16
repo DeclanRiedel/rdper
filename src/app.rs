@@ -63,6 +63,7 @@ pub struct App {
     import_result: Option<std::sync::mpsc::Receiver<Result<Vec<Profile>, String>>>,
     cursor: RemoteCursor,
     cursor_texture: Option<egui::TextureHandle>,
+    last_contact_click: Option<(Uuid, Instant)>,
 }
 
 impl App {
@@ -141,6 +142,7 @@ impl App {
             import_result: None,
             cursor: RemoteCursor::Default,
             cursor_texture: None,
+            last_contact_click: None,
         }
     }
 
@@ -304,6 +306,7 @@ impl App {
         self.last_resize = None;
         self.cursor = RemoteCursor::Default;
         self.cursor_texture = None;
+        self.last_contact_click = None;
     }
 
     fn send(&mut self, events: Vec<ironrdp::pdu::input::fast_path::FastPathInputEvent>) {
@@ -619,7 +622,11 @@ impl App {
                         search.request_focus();
                         self.focus_search = false;
                     }
-                    if search.has_focus() && self.session.is_none() {
+                    if (search.has_focus()
+                        || (search.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter))))
+                        && self.session.is_none()
+                    {
                         let matches: Vec<_> = self
                             .settings
                             .connections
@@ -734,14 +741,24 @@ impl App {
                             });
                         }
                         let response = ui
-                            .add_enabled(self.session.is_none() || active, button)
+                            .push_id(profile.id, |ui| {
+                                ui.add_enabled(self.session.is_none() || active, button)
+                            })
+                            .inner
                             .on_hover_text(format!("{}@{}", profile.username, profile.address));
                         if active && self.reveal_active {
                             response.scroll_to_me(Some(egui::Align::Center));
                         }
                         if response.clicked() && self.session.is_none() {
+                            let now = Instant::now();
+                            let repeated = self.last_contact_click.is_some_and(|(id, at)| {
+                                id == profile.id
+                                    && now.duration_since(at) < Duration::from_millis(400)
+                            });
                             self.select_contact(profile.clone());
-                            if response.double_clicked()
+                            self.last_contact_click = Some((profile.id, now));
+                            if repeated
+                                || response.double_clicked()
                                 || (response.has_focus()
                                     && ui.input(|input| input.key_pressed(egui::Key::Enter)))
                             {
@@ -1535,6 +1552,99 @@ fn resolution_presets(ui: &mut egui::Ui, width: &mut u16, height: &mut u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn double_click_on_contact_requests_connection_without_exposing_credentials() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::load(
+            &ctx,
+            Ok(Store {
+                path: directory.path().join("connections.json"),
+            }),
+        );
+        let profile = Profile {
+            address: "lab.example".into(),
+            username: "alice".into(),
+            remember_password: false,
+            ..Profile::default()
+        };
+        app.draft = profile.clone();
+        app.settings.connections.push(profile);
+        for click in [false, true, true] {
+            let position = egui::pos2(80.0, 68.0);
+            let events = if click {
+                vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            } else {
+                Vec::new()
+            };
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 640.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.sidebar(ctx),
+            );
+        }
+        assert_eq!(app.notice.as_deref(), Some("Enter a password."));
+        assert!(app.session.is_none());
+    }
+
+    #[test]
+    fn enter_in_search_connects_after_text_edit_releases_focus() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::load(
+            &ctx,
+            Ok(Store {
+                path: directory.path().join("connections.json"),
+            }),
+        );
+        app.settings.connections.push(Profile {
+            address: "lab.example".into(),
+            username: "alice".into(),
+            remember_password: false,
+            ..Profile::default()
+        });
+        app.search = "lab".into();
+        app.focus_search = true;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 640.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw.clone(), |ctx| app.sidebar(ctx));
+        let mut enter = raw;
+        enter.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(enter, |ctx| app.sidebar(ctx));
+        assert_eq!(app.notice.as_deref(), Some("Enter a password."));
+    }
 
     #[test]
     fn password_undo_cannot_restore_a_cleared_secret() {
