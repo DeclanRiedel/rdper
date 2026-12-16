@@ -60,6 +60,7 @@ with tempfile.TemporaryDirectory(prefix="rdper-package-") as temporary:
     licenses = docs / "licenses"
     licenses.mkdir()
     shutil.copy2(repo / "assets/icons/LICENSE.qlementine-icons", licenses)
+    shutil.copy2(repo / "assets/fonts/Inter-LICENSE.txt", licenses)
     shutil.copytree(repo / "vendor/iso7816", licenses / "iso7816", ignore=shutil.ignore_patterns("src", "Cargo.toml"))
     if system == "darwin":
         subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(stage / "rdper.app")], check=True)

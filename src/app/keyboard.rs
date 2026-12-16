@@ -331,10 +331,7 @@ impl App {
         if self.keys.leader.prefix.is_some() {
             self.keys.leader.cancel();
             self.restore_command_focus(ctx);
-        } else if self.keys.palette.take().is_some()
-            || std::mem::take(&mut self.keys.help)
-            || std::mem::take(&mut self.keys.display)
-        {
+        } else if self.keys.palette.take().is_some() || std::mem::take(&mut self.keys.help) {
             self.restore_command_focus(ctx);
         } else if self.remote.certificate.is_some() {
             if let Some(challenge) = self.remote.certificate.take() {
@@ -356,11 +353,16 @@ impl App {
             || ctx.memory(|memory| memory.focused()) == Some(egui::Id::new("contact_search"))
         {
             self.cancel_search(ctx);
-        } else if let Some(id) = text_focus(ctx) {
+        } else if let Some(id) =
+            text_focus(ctx).or(self.keys.editor_origin.filter(|_| self.keys.insert_mode))
+        {
             self.keys.editor_origin = Some(id);
             self.keys.insert_mode = false;
             self.keys.surface = Surface::Right;
             surrender(ctx);
+        } else if self.drawer_open() {
+            self.close_drawer(ctx);
+            self.restore_command_focus(ctx);
         } else {
             self.focus_contacts(ctx);
         }
@@ -430,6 +432,7 @@ impl App {
                 restore = false;
             }
             EnterRemote => {
+                self.close_drawer(ctx);
                 self.keys.insert_mode = false;
                 surrender(ctx);
                 self.keys.surface = Surface::Right;
@@ -437,13 +440,15 @@ impl App {
                 restore = false;
             }
             NewContact => {
-                self.keys.insert_mode = true;
                 self.select_contact(Profile::default());
+                self.open_contact_drawer();
+                self.keys.insert_mode = true;
                 self.focus_host = true;
                 self.keys.surface = Surface::Right;
                 restore = false;
             }
             EditContact => {
+                self.open_contact_drawer();
                 self.keys.insert_mode = true;
                 self.focus_host = true;
                 self.keys.surface = Surface::Right;
@@ -453,8 +458,9 @@ impl App {
                 self.save_profile();
             }
             DuplicateContact => {
-                self.keys.insert_mode = true;
                 self.select_contact(self.draft.duplicate());
+                self.open_contact_drawer();
+                self.keys.insert_mode = true;
                 self.save_profile();
                 self.focus_host = true;
                 self.keys.surface = Surface::Right;
@@ -516,10 +522,12 @@ impl App {
             Connect => {
                 self.keys.insert_mode = false;
                 if self.remote.connected {
+                    self.close_drawer(ctx);
                     self.keys.enter_remote = Some(self.draft.id);
                 } else {
                     self.connect(ctx);
                     if self.remote.session.is_some() || self.pending_reconnect {
+                        self.contact_drawer = false;
                         self.keys.enter_remote = Some(self.draft.id);
                     }
                 }
@@ -551,6 +559,7 @@ impl App {
             }
             ToggleSidebar => self.sidebar_visible = !self.sidebar_visible,
             ToggleOptions => {
+                self.open_contact_drawer();
                 self.options_open = !self.options_open;
                 self.keys.surface = Surface::Right;
             }
@@ -560,6 +569,8 @@ impl App {
             }
             DisplaySettings => {
                 self.remote.release();
+                self.contact_drawer = false;
+                self.keys.remote_input = None;
                 self.keys.display = true;
                 self.keys.origin = origin;
                 surrender(ctx);
@@ -932,6 +943,7 @@ impl App {
                     if self.remote.connected {
                         self.run_command(Command::EnterRemote, ctx);
                     } else if let Some(id) = self.keys.editor_origin {
+                        self.open_contact_drawer();
                         self.keys.insert_mode = true;
                         ctx.memory_mut(|memory| memory.request_focus(id));
                     } else {
@@ -1003,13 +1015,12 @@ impl App {
                             let reason = self.command_unavailable(entry.command);
                             let response = ui.add_enabled(
                                 reason.is_none(),
-                                egui::Button::new(format!(
-                                    "{}    {}",
-                                    entry.label,
-                                    entry.shortcut()
-                                ))
-                                .selected(index == selected)
-                                .min_size(egui::vec2(ui.available_width(), 28.0)),
+                                egui::Button::new(entry.label)
+                                    .shortcut_text(
+                                        RichText::new(entry.shortcut()).small().monospace(),
+                                    )
+                                    .selected(index == selected)
+                                    .min_size(egui::vec2(ui.available_width(), 28.0)),
                             );
                             if index == selected {
                                 response.scroll_to_me(Some(egui::Align::Center));
@@ -1065,18 +1076,6 @@ impl App {
             if close {
                 self.dismiss_keyboard_surface(ctx);
             }
-        } else if self.keys.display {
-            let mut close = false;
-            let response =
-                egui::Modal::new(egui::Id::new("keyboard_display_options")).show(ctx, |ui| {
-                    self.display_controls(ui);
-                    close = ui.button("Close · Esc").clicked();
-                });
-            close |= response.should_close();
-            if close || self.remote.session.is_none() {
-                self.keys.display = false;
-                self.restore_command_focus(ctx);
-            }
         }
         let Some(prefix) = self.keys.leader.prefix.clone() else {
             self.keys.hint_rect = None;
@@ -1086,7 +1085,7 @@ impl App {
         let mut choice = None;
         let mut cancel = false;
         let response=egui::Area::new(egui::Id::new("leader_hints")).anchor(egui::Align2::CENTER_BOTTOM,egui::vec2(0.0,-12.0)).order(egui::Order::Foreground).show(ctx,|ui| {
-            egui::Frame::new().fill(SIDEBAR).stroke(egui::Stroke::new(1.0,ACCENT)).inner_margin(8).corner_radius(5).show(ui,|ui| {
+            egui::Frame::new().fill(SIDEBAR).stroke(egui::Stroke::new(1.0,ACCENT)).inner_margin(8).corner_radius(4).show(ui,|ui| {
                 ui.set_width((ctx.content_rect().width()-48.0).max(180.0));
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("Space {}",prefix.chars().map(|key|key.to_string()).collect::<Vec<_>>().join(" "))).monospace().color(if self.keys.leader.invalid {Color32::from_rgb(235,157,140)}else{ACCENT_LIGHT})).on_hover_text("Backspace goes up; Esc cancels. Invalid keys stay out of text fields.");
@@ -1150,6 +1149,7 @@ mod tests {
             .unwrap();
         let ctx = egui::Context::default();
         let mut app = App::load(&ctx, Ok(store));
+        app.contact_drawer = true;
         frame(&mut app, &ctx, Vec::new());
         (app, ctx, directory)
     }
@@ -1271,6 +1271,10 @@ mod tests {
         press(&mut app, &ctx, egui::Key::Escape);
         assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
         assert_eq!(app.password.as_str(), "fixture-secret");
+        press(&mut app, &ctx, egui::Key::Escape);
+        press(&mut app, &ctx, egui::Key::Escape);
+        assert!(!app.drawer_open());
+        assert!(app.password.is_empty());
     }
     #[test]
     fn leader_rechecks_availability_and_delete_only_opens_confirmation() {
@@ -1433,6 +1437,18 @@ mod tests {
                 .unwrap();
                 press(&mut app, &ctx, egui::Key::F8);
                 assert!(!app.remote.capture);
+                app.run_command(Command::DisplaySettings, &ctx);
+                frame(&mut app, &ctx, Vec::new());
+                assert!(app.keys.display && app.drawer_rect.is_some());
+                assert!(!app.modal_open() && !app.remote.capture);
+                assert!(app.remote.connected && app.remote.texture.is_some());
+                press(&mut app, &ctx, egui::Key::Escape);
+                assert!(!app.drawer_open() && !app.remote.capture);
+                assert!(app.remote.connected && app.remote.session.is_some());
+                app.run_command(Command::EnterRemote, &ctx);
+                frame(&mut app, &ctx, Vec::new());
+                assert!(app.remote.capture);
+                press(&mut app, &ctx, egui::Key::F8);
                 press(&mut app, &ctx, egui::Key::Space);
                 assert_eq!(app.keys.leader.prefix.as_deref(), Some(""));
                 app.disconnect();

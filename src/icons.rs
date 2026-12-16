@@ -8,10 +8,12 @@ pub enum Icon {
     Keyboard,
     Maximize,
     Minimize,
-    Menu,
     Play,
     Search,
     Settings,
+    ChevronLeft,
+    ChevronRight,
+    Edit,
 }
 
 impl Icon {
@@ -23,10 +25,12 @@ impl Icon {
             Self::Keyboard => egui::include_image!("../assets/icons/keyboard.svg"),
             Self::Maximize => egui::include_image!("../assets/icons/maximize.svg"),
             Self::Minimize => egui::include_image!("../assets/icons/minimize.svg"),
-            Self::Menu => egui::include_image!("../assets/icons/menu.svg"),
             Self::Play => egui::include_image!("../assets/icons/play.svg"),
             Self::Search => egui::include_image!("../assets/icons/search.svg"),
             Self::Settings => egui::include_image!("../assets/icons/settings.svg"),
+            Self::ChevronLeft => egui::include_image!("../assets/icons/chevron-left.svg"),
+            Self::ChevronRight => egui::include_image!("../assets/icons/chevron-right.svg"),
+            Self::Edit => egui::include_image!("../assets/icons/edit.svg"),
         };
         egui::Image::new(source).fit_to_exact_size(egui::vec2(14.0, 14.0))
     }

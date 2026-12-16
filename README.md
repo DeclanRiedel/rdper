@@ -40,18 +40,18 @@ cargo run --locked
 
 ## Connect
 
-1. Enter a server address, username, and password. The connection name is optional.
+1. Add a contact with **+**, or select one and use the edit icon. Enter a server address, username, and password in the right drawer. The connection name is optional.
 2. **Connect** saves the contact and starts the session; **Save** keeps it for later. **Remember password** stores the password in the OS credential vault. Select a saved contact, then Connect; its stored password is loaded only when needed.
 3. If a certificate cannot be verified, compare its SHA-256 fingerprint with the server before trusting it. Remembering trust is optional and scoped to the server and port.
 4. Click the remote desktop to send keyboard and mouse input. Press **F8** to release the keyboard. The toolbar provides fullscreen, Ctrl+Alt+Del, and disconnect.
 
 Addresses can be hostnames, IPv4 addresses, or IPv6 addresses. Port defaults to 3389. Examples: `server.example`, `10.0.0.8:3390`, `[2001:db8::1]:3389`.
 
-**Options** contains domain, security, display mode, and desktop resolution. While connected, open the resolution control in the toolbar to choose fit to window, actual size with 50–200% zoom, or automatic remote resizing. Presets and custom dimensions can change the remote resolution without disconnecting when the server supports the RDP Display Control channel. A reconnect action is available for other servers. Display preferences are saved per contact. The menu icon hides the sidebar; the active contact has a solid midnight-green background. Double-click a contact or press Enter in search to connect. In local NORMAL mode, `/` focuses search; Up/Down selects matches. F8 releases remote input before local navigation. Right-click a contact to duplicate it. The contacts menu imports Remmina files or a folder; dropping `.remmina` files onto rdper also imports them. Imports skip duplicates and never copy passwords, certificate trust, or plaintext RDP settings. SSH-tunnel profiles require a separately configured tunnel.
+**Options** contains domain, security, display mode, and desktop resolution. While connected, open the resolution control in the toolbar to choose fit to window, actual size with 50–200% zoom, or automatic remote resizing. Presets and custom dimensions can change the remote resolution without disconnecting when the server supports the RDP Display Control channel. A reconnect action is available for other servers. Display preferences are saved per contact. The bottom chevron collapses contacts into a narrow initials rail; the active contact has a solid midnight-green background. Double-click a contact or press Enter in search to connect. In local NORMAL mode, `/` focuses search; Up/Down selects matches. F8 releases remote input before local navigation. Right-click a contact to duplicate it. The contacts menu imports Remmina files or a folder; dropping `.remmina` files onto rdper also imports them. Imports skip duplicates and never copy passwords, certificate trust, or plaintext RDP settings. SSH-tunnel profiles require a separately configured tunnel.
 
 Right-click a contact to favorite it; favorites stay first. The contacts menu sorts by name or most recent successful connection and remembers that choice. Failed attempts do not change recent history. **Export contacts** writes a portable JSON file without passwords, vault identifiers, certificate trust, clipboard permissions or recent history. Existing files are preserved; choose a new filename. Import that JSON through **Import contacts** or drop it onto rdper; imported contacts receive new IDs, password remembering and clipboard sharing are off, and duplicate endpoints/accounts are skipped. Exports include server addresses and usernames, so share them deliberately.
 
-Click another contact to switch sessions or open its connection form. Existing sessions stay connected. The selected connected contact has a green fill; other open contacts have a small state indicator. Switching releases held keys and disables clipboard exchange for the background session. Right-click an open contact to close only that connection. Up to eight session views may be open at once; closed/error views can also be dismissed from that menu. Background graphics remain coalesced until selected.
+Click another contact to switch sessions or select it for connection. Use the edit icon or `Space c e` for its form. Existing sessions stay connected. The selected connected contact has a green fill; other open contacts have a small state indicator. Switching releases held keys and disables clipboard exchange for the background session. Right-click an open contact to close only that connection. Up to eight session views may be open at once; closed/error views can also be dismissed from that menu. Background graphics remain coalesced until selected.
 
 Options also provides server keyboard layouts (US, UK, German, French, Spanish, Dvorak), 100/150/200% remote UI scaling, automatic reconnect, and optional text clipboard sharing. macOS Command shortcuts map to remote Ctrl; the keyboard menu sends Ctrl+Alt+Del, Alt+Tab, or Windows/Super explicitly. Ctrl+Alt+Enter toggles fullscreen. Actual-size mode uses nearest-neighbor rendering; fit mode uses smooth scaling. Server cursors are drawn within the remote desktop, without moving the local pointer.
 
@@ -65,9 +65,11 @@ New contacts default to **NLA required**. Select **TLS (for xrdp)** only for ser
 
 Windows servers need Remote Desktop enabled and an account allowed to log in. Linux servers need an RDP service such as xrdp or GNOME Remote Desktop. Network access to the configured RDP port is required.
 
+The interface bundles Inter typography and keeps the midnight-green palette. Contact editing and live display controls use a resizable right drawer. Opening a drawer releases remote input; closing it leaves capture released until you enter the desktop again. Escape leaves text entry, then closes the drawer; clicking outside also closes it. Closing the contact drawer clears its unsaved password.
+
 ## Keyboard
 
-rdper follows [Tern](https://github.com/DeclanRiedel/tern/blob/main/src/commands.rs) and [Sift](https://github.com/DeclanRiedel/sift/blob/master/docs/PLANS/keyboard-first-desktop.md): local Vim navigation, plus a shared application command vocabulary. The compact toolbar mode shows **NORMAL**, **INSERT**, **COMMAND**, **WAIT** or **REMOTE**. Click it or press `?` in NORMAL mode for the keyboard reference.
+rdper follows [Tern](https://github.com/DeclanRiedel/tern/blob/main/src/commands.rs) and [Sift](https://github.com/DeclanRiedel/sift/blob/master/docs/PLANS/keyboard-first-desktop.md): local Vim navigation, plus a shared application command vocabulary. The compact toolbar shows the local input mode, or **F8** when the remote owns input. Click the local mode or press `?` in NORMAL mode for the keyboard reference.
 
 | Local key | Action |
 | --- | --- |

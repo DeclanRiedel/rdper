@@ -17,6 +17,7 @@ use crate::{
     session::{RemoteCursor, Session},
 };
 
+mod chrome;
 mod contact_actions;
 mod desktop;
 mod keyboard;
@@ -27,11 +28,10 @@ use keyboard::Keyboard;
 
 const MAX_SESSIONS: usize = 8;
 
-const MUTED: Color32 = Color32::from_gray(150);
-const BACKGROUND: Color32 = Color32::from_rgb(18, 25, 27);
-const SIDEBAR: Color32 = Color32::from_rgb(16, 27, 29);
-const ACCENT: Color32 = Color32::from_rgb(0, 73, 83);
-const ACCENT_LIGHT: Color32 = Color32::from_rgb(105, 177, 178);
+use crate::appearance::{
+    ACCENT, ACCENT_LIGHT, BACKGROUND, BORDER, MUTED, RAIL_WIDTH, SELECTED, SIDEBAR, SIDEBAR_WIDTH,
+    SURFACE, TOOLBAR_HEIGHT,
+};
 
 pub struct App {
     keys: Keyboard,
@@ -50,6 +50,8 @@ pub struct App {
     delete_id: Option<Uuid>,
     fullscreen: bool,
     options_open: bool,
+    contact_drawer: bool,
+    drawer_rect: Option<egui::Rect>,
     focus_host: bool,
     focus_password: bool,
     credentials: CredentialWorker,
@@ -74,25 +76,7 @@ impl App {
     }
 
     fn load(ctx: &egui::Context, store: Result<Store>) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = BACKGROUND;
-        visuals.window_fill = Color32::from_rgb(24, 37, 40);
-        visuals.extreme_bg_color = Color32::from_rgb(27, 38, 41);
-        visuals.selection.bg_fill = ACCENT;
-        visuals.selection.stroke.color = ACCENT_LIGHT;
-        visuals.hyperlink_color = ACCENT_LIGHT;
-        visuals.widgets.active.bg_fill = ACCENT;
-        visuals.widgets.active.fg_stroke.color = Color32::WHITE;
-        visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
-        visuals.widgets.noninteractive.bg_stroke =
-            egui::Stroke::new(1.0_f32, Color32::from_gray(48));
-        ctx.set_visuals(visuals);
-        egui_extras::install_image_loaders(ctx);
-        ctx.style_mut(|style| {
-            style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-            style.spacing.button_padding = egui::vec2(10.0, 6.0);
-            style.spacing.interact_size.y = 28.0;
-        });
+        crate::appearance::install(ctx);
         let (store, settings, storage_error) = match store {
             Ok(store) => match store.load().and_then(|settings| {
                 check_loaded_settings(&settings)?;
@@ -105,6 +89,7 @@ impl App {
         };
         let mut initial_contacts = settings.connections.clone();
         crate::contacts::sort(&mut initial_contacts, settings.contact_sort);
+        let contact_drawer = initial_contacts.is_empty();
         let draft = initial_contacts.into_iter().next().unwrap_or_default();
         Self {
             keys: Keyboard::default(),
@@ -123,6 +108,8 @@ impl App {
             delete_id: None,
             fullscreen: false,
             options_open: false,
+            contact_drawer,
+            drawer_rect: None,
             focus_host: false,
             focus_password: false,
             credentials: CredentialWorker::new(ctx.clone()),
@@ -246,7 +233,7 @@ impl App {
         }
         if self.draft.display_mode == DisplayMode::Resize {
             let area = ctx.content_rect().size()
-                - egui::vec2(if self.sidebar_visible { 236.0 } else { 16.0 }, 54.0);
+                - egui::vec2(self.sidebar_width() + 16.0, TOOLBAR_HEIGHT + 16.0);
             let size = normalized_size(
                 (area.x * ctx.pixels_per_point()).max(0.0) as u16,
                 (area.y * ctx.pixels_per_point()).max(0.0) as u16,
@@ -289,6 +276,8 @@ impl App {
                 self.failure = None;
                 self.remote = Desktop::default();
                 self.remote.session = Some(session);
+                self.contact_drawer = false;
+                self.keys.display = false;
                 self.remote.session_title = self.draft.title().to_owned();
                 self.remote.active_profile = Some(self.draft.clone());
                 self.remote.reveal_active = true;
@@ -503,6 +492,7 @@ impl App {
         self.keys.origin = None;
         self.keys.enter_remote = None;
         self.keys.search_origin = None;
+        self.keys.display = false;
         self.keys.pending_g = false;
         self.keys.insert_mode = false;
         self.keys.editor_origin = None;
@@ -513,6 +503,9 @@ impl App {
             }) {
                 self.remote = self.background.swap_remove(index);
             }
+        }
+        if self.remote.session.is_some() {
+            self.contact_drawer = false;
         }
         self.draft = profile;
         self.clear_password();
@@ -590,89 +583,110 @@ impl App {
 
     fn sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("connections")
-            .exact_width(220.0)
+            .exact_width(self.sidebar_width())
             .resizable(false)
-            .frame(egui::Frame::new().fill(SIDEBAR).inner_margin(10))
+            .frame(
+                egui::Frame::new()
+                    .fill(SIDEBAR)
+                    .inner_margin(8)
+                    .stroke(egui::Stroke::new(1.0, BORDER)),
+            )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(Icon::Search.image().tint(MUTED));
-                    let width = (ui.available_width() - 72.0).max(40.0);
-                    let search = ui.add(
-                        egui::TextEdit::singleline(&mut self.search)
-                            .id(egui::Id::new("contact_search"))
-                            .hint_text("Filter")
-                            .frame(false)
-                            .desired_width(width),
-                    );
-                    if self.focus_search {
-                        search.request_focus();
-                        self.focus_search = false;
-                    }
-                    if search.has_focus()
-                        || (search.lost_focus()
-                            && ui.input(|input| input.key_pressed(egui::Key::Enter)))
-                    {
-                        let mut matches: Vec<_> = self
-                            .settings
-                            .connections
-                            .iter()
-                            .filter(|profile| {
-                                format!("{} {} {}", profile.name, profile.address, profile.username)
+                if self.sidebar_visible {
+                    ui.horizontal(|ui| {
+                        ui.add(Icon::Search.image().tint(MUTED));
+                        let width = (ui.available_width() - 72.0).max(40.0);
+                        let search = ui.add(
+                            egui::TextEdit::singleline(&mut self.search)
+                                .id(egui::Id::new("contact_search"))
+                                .hint_text("Filter")
+                                .frame(false)
+                                .desired_width(width),
+                        );
+                        if self.focus_search {
+                            search.request_focus();
+                            self.focus_search = false;
+                        }
+                        if search.has_focus()
+                            || (search.lost_focus()
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                        {
+                            let mut matches: Vec<_> = self
+                                .settings
+                                .connections
+                                .iter()
+                                .filter(|profile| {
+                                    format!(
+                                        "{} {} {}",
+                                        profile.name, profile.address, profile.username
+                                    )
                                     .to_lowercase()
                                     .contains(&self.search.to_lowercase())
-                            })
-                            .cloned()
-                            .collect();
-                        crate::contacts::sort(&mut matches, self.settings.contact_sort);
-                        if !matches.is_empty() {
-                            let current = matches.iter().position(|p| p.id == self.draft.id);
-                            let direction = ui.input(|input| {
-                                if input.key_pressed(egui::Key::ArrowDown) {
-                                    1
-                                } else if input.key_pressed(egui::Key::ArrowUp) {
-                                    -1
-                                } else {
-                                    0
+                                })
+                                .cloned()
+                                .collect();
+                            crate::contacts::sort(&mut matches, self.settings.contact_sort);
+                            if !matches.is_empty() {
+                                let current = matches.iter().position(|p| p.id == self.draft.id);
+                                let direction = ui.input(|input| {
+                                    if input.key_pressed(egui::Key::ArrowDown) {
+                                        1
+                                    } else if input.key_pressed(egui::Key::ArrowUp) {
+                                        -1
+                                    } else {
+                                        0
+                                    }
+                                });
+                                if direction != 0 {
+                                    let index = match (current, direction) {
+                                        (Some(index), 1) => (index + 1) % matches.len(),
+                                        (Some(index), _) => {
+                                            (index + matches.len() - 1) % matches.len()
+                                        }
+                                        (None, _) => 0,
+                                    };
+                                    self.select_contact(matches[index].clone());
+                                    self.focus_password = false;
                                 }
-                            });
-                            if direction != 0 {
-                                let index = match (current, direction) {
-                                    (Some(index), 1) => (index + 1) % matches.len(),
-                                    (Some(index), _) => (index + matches.len() - 1) % matches.len(),
-                                    (None, _) => 0,
-                                };
-                                self.select_contact(matches[index].clone());
-                                self.focus_password = false;
-                            }
-                            if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                                self.select_contact(matches[current.unwrap_or(0)].clone());
-                                self.connect(ctx);
+                                if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                                    self.select_contact(matches[current.unwrap_or(0)].clone());
+                                    self.connect(ctx);
+                                }
                             }
                         }
-                    }
-                    if ui
-                        .add(egui::Button::image(Icon::Add.image()).frame(false))
-                        .on_hover_text("New connection")
-                        .clicked()
-                    {
-                        self.run_command(Command::NewContact, ctx);
-                    }
-                    let menu = Icon::Settings.button(ui, "Contacts");
-                    egui::Popup::menu(&menu).show(|ui| {
-                        for command in [
-                            Command::ImportContacts,
-                            Command::ExportContacts,
-                            Command::ServerTrust,
-                        ] {
-                            self.command_menu_item(ui, command);
+                        if ui
+                            .add(egui::Button::image(Icon::Add.image()).frame(false))
+                            .on_hover_text("New connection")
+                            .clicked()
+                        {
+                            self.run_command(Command::NewContact, ctx);
                         }
-                        ui.separator();
-                        for command in [Command::SortName, Command::SortRecent] {
-                            self.command_menu_item(ui, command);
+                        let menu = Icon::Settings.button(ui, "Contacts");
+                        egui::Popup::menu(&menu).show(|ui| {
+                            for command in [
+                                Command::ImportContacts,
+                                Command::ExportContacts,
+                                Command::ServerTrust,
+                            ] {
+                                self.command_menu_item(ui, command);
+                            }
+                            ui.separator();
+                            for command in [Command::SortName, Command::SortRecent] {
+                                self.command_menu_item(ui, command);
+                            }
+                        });
+                    });
+                } else {
+                    ui.vertical_centered(|ui| {
+                        if Icon::Search.button(ui, "Find contacts · /").clicked() {
+                            self.run_command(Command::FindContacts, ctx);
+                        }
+                        if Icon::Add.button(ui, "New contact · Space c n").clicked() {
+                            self.run_command(Command::NewContact, ctx);
                         }
                     });
-                });
-                ui.add_space(4.0);
+                }
+                ui.add_space(8.0);
                 let query = self.search.to_lowercase();
                 let mut profiles: Vec<_> = self
                     .settings
@@ -694,142 +708,227 @@ impl App {
                     .cloned()
                     .collect();
                 crate::contacts::sort(&mut profiles, self.settings.contact_sort);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    if profiles.is_empty() && !query.is_empty() {
-                        ui.label(RichText::new("No matches").small().color(MUTED));
-                    }
-                    for profile in profiles {
-                        let active = self
-                            .remote
-                            .active_profile
-                            .as_ref()
-                            .is_some_and(|active| active.id == profile.id);
-                        let selected = active || self.draft.id == profile.id;
-                        let live = self.background.iter().find(|desktop| {
-                            desktop
+                egui::ScrollArea::vertical()
+                    .max_height((ui.available_height() - 40.0).max(0.0))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if profiles.is_empty() && !query.is_empty() {
+                            ui.label(RichText::new("No matches").small().color(MUTED));
+                        }
+                        for profile in profiles {
+                            let active = self
+                                .remote
                                 .active_profile
                                 .as_ref()
-                                .is_some_and(|p| p.id == profile.id)
-                        });
-                        let live_session = live.is_some_and(|d| d.session.is_some());
-                        let has_live = live.is_some();
-                        let indicator = if live.is_some_and(|d| d.certificate.is_some()) {
-                            "? "
-                        } else if live.is_some_and(|d| d.connected) {
-                            "● "
-                        } else if live.is_some_and(|d| d.session.is_some()) {
-                            "◌ "
-                        } else if live.is_some_and(|d| d.notice.is_some()) {
-                            "! "
-                        } else {
-                            ""
-                        };
-                        let mut button = egui::Button::image_and_text(
-                            Icon::Desktop.image(),
-                            RichText::new(format!(
-                                "{indicator}{}{}",
-                                if profile.favorite { "★ " } else { "" },
-                                profile.title()
-                            ))
-                            .color(
-                                if active && self.remote.connected {
-                                    Color32::WHITE
-                                } else {
-                                    ui.visuals().text_color()
-                                },
-                            ),
-                        )
-                        .image_tint_follows_text_color(true)
-                        .truncate()
-                        .selected(selected)
-                        .frame_when_inactive(selected)
-                        .min_size(egui::vec2(ui.available_width(), 36.0));
-                        if selected {
-                            button = button.fill(if active && self.remote.connected {
-                                ACCENT
+                                .is_some_and(|active| active.id == profile.id);
+                            let selected = active || self.draft.id == profile.id;
+                            let live = self.background.iter().find(|desktop| {
+                                desktop
+                                    .active_profile
+                                    .as_ref()
+                                    .is_some_and(|p| p.id == profile.id)
+                            });
+                            let live_session = live.is_some_and(|d| d.session.is_some());
+                            let has_live = live.is_some();
+                            let indicator = if live.is_some_and(|d| d.certificate.is_some()) {
+                                "? "
+                            } else if live.is_some_and(|d| d.connected) {
+                                "● "
+                            } else if live.is_some_and(|d| d.session.is_some()) {
+                                "◌ "
+                            } else if live.is_some_and(|d| d.notice.is_some()) {
+                                "! "
                             } else {
-                                Color32::from_rgb(31, 44, 47)
-                            });
-                        }
-                        let response = ui
-                            .push_id(profile.id, |ui| ui.add(button))
-                            .inner
-                            .on_hover_text(format!("{}@{}", profile.username, profile.address));
-                        if active && self.remote.reveal_active {
-                            response.scroll_to_me(Some(egui::Align::Center));
-                        }
-                        if response.clicked() {
-                            let now = Instant::now();
-                            let repeated = self.last_contact_click.is_some_and(|(id, at)| {
-                                id == profile.id
-                                    && now.duration_since(at) < Duration::from_millis(400)
-                            });
-                            self.select_contact(profile.clone());
-                            self.last_contact_click = Some((profile.id, now));
-                            if repeated
-                                || response.double_clicked()
-                                || (response.has_focus()
-                                    && ui.input(|input| input.key_pressed(egui::Key::Enter)))
-                            {
-                                self.connect(ctx);
-                            }
-                        }
-                        response.context_menu(|ui| {
-                            if ui.button("Server trust…").clicked() {
-                                self.show_trust(
-                                    crate::config::Endpoint::parse(&profile.address)
-                                        .ok()
-                                        .map(|endpoint| endpoint.key()),
-                                );
-                                ui.close();
-                            }
-                            if ui
-                                .button(if profile.favorite {
-                                    "Unfavorite"
-                                } else {
-                                    "Favorite"
-                                })
-                                .clicked()
-                            {
-                                self.toggle_favorite(profile.id);
-                                ui.close();
-                            }
-                            if ui
-                                .button(if active || live_session {
-                                    "Switch"
-                                } else {
-                                    "Connect"
-                                })
-                                .clicked()
-                            {
-                                self.select_contact(profile.clone());
-                                self.connect(ctx);
-                                ui.close();
-                            }
-                            if (active || has_live) && ui.button("Close connection").clicked() {
-                                if active {
-                                    self.disconnect();
-                                } else {
-                                    self.background.retain(|desktop| {
-                                        desktop.active_profile.as_ref().map(|p| p.id)
-                                            != Some(profile.id)
+                                ""
+                            };
+                            let response = ui
+                                .push_id(profile.id, |ui| {
+                                    let color = if active && self.remote.connected {
+                                        Color32::WHITE
+                                    } else {
+                                        ui.visuals().text_color()
+                                    };
+                                    let initials: String = profile
+                                        .title()
+                                        .chars()
+                                        .filter(|character| !character.is_whitespace())
+                                        .take(2)
+                                        .flat_map(char::to_uppercase)
+                                        .collect();
+                                    let mut button = egui::Button::new(if self.sidebar_visible {
+                                        String::new()
+                                    } else {
+                                        initials
+                                    })
+                                    .selected(selected)
+                                    .stroke(egui::Stroke::NONE)
+                                    .min_size(egui::vec2(ui.available_width(), 32.0));
+                                    if selected {
+                                        button = button.fill(if active && self.remote.connected {
+                                            ACCENT
+                                        } else {
+                                            SELECTED
+                                        });
+                                    } else {
+                                        button = button.frame_when_inactive(false);
+                                    }
+                                    let response = ui.add(button);
+                                    response.widget_info(|| {
+                                        egui::WidgetInfo::selected(
+                                            egui::WidgetType::SelectableLabel,
+                                            ui.is_enabled(),
+                                            selected,
+                                            profile.title(),
+                                        )
                                     });
+                                    if self.sidebar_visible {
+                                        Icon::Desktop.image().tint(color).paint_at(
+                                            ui,
+                                            egui::Rect::from_center_size(
+                                                egui::pos2(
+                                                    response.rect.left() + 15.0,
+                                                    response.rect.center().y,
+                                                ),
+                                                egui::vec2(14.0, 14.0),
+                                            ),
+                                        );
+                                        let text = format!(
+                                            "{indicator}{}{}",
+                                            if profile.favorite { "★ " } else { "" },
+                                            profile.title()
+                                        );
+                                        let mut job = egui::text::LayoutJob::simple(
+                                            text,
+                                            egui::FontId::proportional(13.0),
+                                            color,
+                                            (response.rect.width() - 40.0).max(0.0),
+                                        );
+                                        job.wrap.max_rows = 1;
+                                        job.wrap.break_anywhere = true;
+                                        let galley = ui.painter().layout_job(job);
+                                        ui.painter()
+                                            .with_clip_rect(response.rect.shrink(3.0))
+                                            .galley(
+                                                egui::pos2(
+                                                    response.rect.left() + 31.0,
+                                                    response.rect.center().y
+                                                        - galley.size().y / 2.0,
+                                                ),
+                                                galley,
+                                                color,
+                                            );
+                                    } else if live.is_some_and(|desktop| desktop.connected) {
+                                        ui.painter().circle_filled(
+                                            response.rect.right_top() + egui::vec2(-5.0, 5.0),
+                                            2.5,
+                                            ACCENT_LIGHT,
+                                        );
+                                    }
+                                    response
+                                })
+                                .inner
+                                .on_hover_text(format!(
+                                    "{}\n{}@{}",
+                                    profile.title(),
+                                    profile.username,
+                                    profile.address
+                                ));
+                            if active && self.remote.reveal_active {
+                                response.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            if response.clicked() {
+                                let now = Instant::now();
+                                let repeated = self.last_contact_click.is_some_and(|(id, at)| {
+                                    id == profile.id
+                                        && now.duration_since(at) < Duration::from_millis(400)
+                                });
+                                self.select_contact(profile.clone());
+                                self.last_contact_click = Some((profile.id, now));
+                                if repeated
+                                    || response.double_clicked()
+                                    || (response.has_focus()
+                                        && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                                {
+                                    self.connect(ctx);
                                 }
-                                ui.close();
                             }
-                            if ui.button("Duplicate").clicked() {
-                                self.select_contact(profile.duplicate());
-                                self.save_profile();
-                                ui.close();
-                            }
-                            if ui
-                                .add_enabled(!active && !has_live, egui::Button::new("Delete"))
-                                .clicked()
-                            {
-                                self.delete_id = Some(profile.id);
-                                ui.close();
-                            }
-                        });
+                            response.context_menu(|ui| {
+                                if ui.button("Server trust…").clicked() {
+                                    self.show_trust(
+                                        crate::config::Endpoint::parse(&profile.address)
+                                            .ok()
+                                            .map(|endpoint| endpoint.key()),
+                                    );
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(if profile.favorite {
+                                        "Unfavorite"
+                                    } else {
+                                        "Favorite"
+                                    })
+                                    .clicked()
+                                {
+                                    self.toggle_favorite(profile.id);
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(if active || live_session {
+                                        "Switch"
+                                    } else {
+                                        "Connect"
+                                    })
+                                    .clicked()
+                                {
+                                    self.select_contact(profile.clone());
+                                    self.connect(ctx);
+                                    ui.close();
+                                }
+                                if (active || has_live) && ui.button("Close connection").clicked() {
+                                    if active {
+                                        self.disconnect();
+                                    } else {
+                                        self.background.retain(|desktop| {
+                                            desktop.active_profile.as_ref().map(|p| p.id)
+                                                != Some(profile.id)
+                                        });
+                                    }
+                                    ui.close();
+                                }
+                                if ui.button("Duplicate").clicked() {
+                                    self.select_contact(profile.duplicate());
+                                    self.save_profile();
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(!active && !has_live, egui::Button::new("Delete"))
+                                    .clicked()
+                                {
+                                    self.delete_id = Some(profile.id);
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
+                ui.add_space((ui.available_height() - 28.0).max(0.0));
+                ui.horizontal(|ui| {
+                    let icon = if self.sidebar_visible {
+                        Icon::ChevronLeft
+                    } else {
+                        Icon::ChevronRight
+                    };
+                    if icon
+                        .button(
+                            ui,
+                            if self.sidebar_visible {
+                                "Collapse contacts · Space v s"
+                            } else {
+                                "Expand contacts · Space v s"
+                            },
+                        )
+                        .clicked()
+                    {
+                        self.run_command(Command::ToggleSidebar, ctx);
                     }
                 });
             });
@@ -844,7 +943,6 @@ impl App {
             || self.remote.certificate.is_some()
             || self.keys.palette.is_some()
             || self.keys.help
-            || self.keys.display
     }
 
     fn editor(&mut self, ui: &mut egui::Ui) {
@@ -854,8 +952,10 @@ impl App {
             .iter()
             .any(|profile| profile.id == self.draft.id);
         let mut connect_enter = false;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.set_max_width(440.0);
+        egui::ScrollArea::vertical().max_height((ui.available_height()-44.0).max(80.0)).id_salt("contact_drawer").show(ui, |ui| {
+            let field_width = (ui.available_width() - 88.0).max(120.0);
+            ui.style_mut().spacing.text_edit_width = field_width;
+            ui.style_mut().spacing.combo_width = field_width;
             egui::Grid::new("connection_form")
                 .num_columns(2)
                 .min_col_width(76.0)
@@ -924,7 +1024,7 @@ impl App {
                         ui.label("Security");
                         egui::ComboBox::from_id_salt("security")
                             .selected_text(self.draft.security.label())
-                            .width(330.0)
+                            .width(field_width)
                             .show_ui(ui, |ui| {
                                 for security in [Security::Negotiate, Security::Nla, Security::Tls]
                                 {
@@ -962,34 +1062,34 @@ impl App {
                     });
                 ui.add_space(4.0);
             }
-            ui.horizontal(|ui| {
-                ui.add_space(88.0);
-                let connect = ui
-                    .add_enabled(
-                        self.loading_password.is_none() && !self.saving_password,
-                        egui::Button::image_and_text(Icon::Play.image(), "Connect")
-                            .image_tint_follows_text_color(true)
-                            .fill(ACCENT),
-                    )
-                    .clicked();
-                if connect || connect_enter {
-                    self.run_command(Command::Connect,ui.ctx());
-                }
-                if ui
-                    .add_enabled(
-                        self.storage_error.is_none()
-                            && self.loading_password.is_none()
-                            && !self.saving_password,
-                        egui::Button::new("Save"),
-                    )
-                    .clicked()
-                {
-                    self.save_profile();
-                }
-                if saved && ui.add(egui::Button::new("Delete").frame(false)).clicked() {
-                    self.delete_id = Some(self.draft.id);
-                }
-            });
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let connect = ui
+                .add_enabled(
+                    self.loading_password.is_none() && !self.saving_password,
+                    egui::Button::image_and_text(Icon::Play.image(), "Connect")
+                        .image_tint_follows_text_color(true)
+                        .fill(ACCENT),
+                )
+                .clicked();
+            if connect || connect_enter {
+                self.run_command(Command::Connect, ui.ctx());
+            }
+            if ui
+                .add_enabled(
+                    self.storage_error.is_none()
+                        && self.loading_password.is_none()
+                        && !self.saving_password,
+                    egui::Button::new("Save"),
+                )
+                .clicked()
+            {
+                self.save_profile();
+            }
+            if saved && ui.add(egui::Button::new("Delete").frame(false)).clicked() {
+                self.delete_id = Some(self.draft.id);
+            }
         });
     }
 
@@ -1095,6 +1195,7 @@ impl App {
         if self.keys.enter_remote == Some(self.draft.id)
             && self.remote.connected
             && !self.modal_open()
+            && !self.drawer_open()
             && !self.keys.inhibit_remote
             && self.keys.leader.prefix.is_none()
             && ui.input(|input| {
@@ -1174,6 +1275,7 @@ impl App {
                 if self.remote.capture
                     && !clicked_elsewhere
                     && !self.modal_open()
+                    && !self.drawer_open()
                     && !egui::Popup::is_any_open(ui.ctx())
                 {
                     response.request_focus();
@@ -1191,6 +1293,7 @@ impl App {
                 }
                 if self.remote.connected
                     && !self.modal_open()
+                    && !self.drawer_open()
                     && !self.keys.inhibit_remote
                     && self.keys.leader.prefix.is_none()
                     && (response.clicked()
@@ -1213,6 +1316,7 @@ impl App {
                     self.remote.capture = false;
                 }
                 if self.modal_open()
+                    || self.drawer_open()
                     || self.keys.leader.prefix.is_some()
                     || self.keys.inhibit_remote
                     || !self.remote.connected
@@ -1454,7 +1558,7 @@ impl App {
 
 impl App {
     fn ui(&mut self, ctx: &egui::Context) {
-        if self.modal_open() {
+        if self.modal_open() || self.drawer_open() {
             self.remote.release();
         }
         self.poll(ctx);
@@ -1462,6 +1566,24 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.keyboard_input(ctx);
+        if self.drawer_open()
+            && !self.modal_open()
+            && self.drawer_rect.is_some_and(|rect| {
+                ctx.input(|input| {
+                    input.pointer.any_pressed()
+                        && input.pointer.interact_pos().is_some_and(|position| {
+                            position.y >= rect.top() && position.x < rect.left() - 4.0
+                        })
+                })
+            })
+        {
+            self.close_drawer(ctx);
+            ctx.input_mut(|input| {
+                input
+                    .events
+                    .retain(|event| !keyboard::keyboard_event(event))
+            });
+        }
         if self.import_result.is_none() {
             let paths: Vec<_> = ctx.input(|input| {
                 input
@@ -1484,80 +1606,12 @@ impl App {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         let transient_was_open = self.modal_open();
-        // Lay out the sidebar first so it fills the entire window height;
-        // the session toolbar belongs to the remote-desktop pane only.
-        if self.sidebar_visible {
-            self.sidebar(ctx);
+        self.sidebar(ctx);
+        self.session_toolbar(ctx);
+        if self.focus_host || self.focus_password {
+            self.open_contact_drawer();
         }
-        egui::TopBottomPanel::top("session_toolbar")
-            .frame(
-                egui::Frame::new()
-                    .fill(SIDEBAR)
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if Icon::Menu.button(ui, "Toggle connections").clicked() {
-                        self.run_command(Command::ToggleSidebar,ctx);
-                    }
-                    if ui.add(egui::Button::new(RichText::new(self.keyboard_mode(ctx)).small().color(MUTED)).frame(false)).on_hover_text("Space: commands · /: contacts · ?: keyboard reference · F8: release remote input").clicked() {
-                        self.run_command(Command::Help, ctx);
-                    }
-                    if self.remote.session.is_some() {
-                        ui.label(RichText::new(&self.remote.session_title).strong());
-                        if !self.remote.connected {
-                            ui.spinner();
-                            ui.label(RichText::new(&self.remote.status).small().color(MUTED));
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if Icon::Close
-                                .button(
-                                    ui,
-                                    if self.remote.connected {
-                                        "Disconnect"
-                                    } else {
-                                        "Cancel"
-                                    },
-                                )
-                                .clicked()
-                            {
-                                self.run_command(Command::CloseSession,ctx);
-                            }
-                            if self.remote.connected {
-                                let (icon, tooltip) = if self.fullscreen {
-                                    (Icon::Minimize, "Exit fullscreen")
-                                } else {
-                                    (Icon::Maximize, "Fullscreen")
-                                };
-                                if icon.button(ui, tooltip).clicked() {
-                                    self.run_command(Command::ToggleFullscreen,ctx);
-                                }
-                                let keys = Icon::Keyboard.button(ui, "Remote keys");
-                                egui::Popup::menu(&keys).show(|ui| {
-                                    for command in [Command::CtrlAltDelete,Command::AltTab,Command::SuperKey,Command::Help] {self.command_menu_item(ui,command);}
-                                    if ui.button("Release keyboard (F8)").clicked() {
-                                        self.remote.capture = false;
-                                        let events = self.remote.input.release();
-                                        self.send(events);
-                                        ui.close();
-                                    }
-                                });
-                                ui.menu_button(
-                                    format!(
-                                        "{} × {}",
-                                        self.remote.desktop_size[0], self.remote.desktop_size[1]
-                                    ),
-                                    |ui| self.display_controls(ui),
-                                );
-                                if self.remote.capture {
-                                    ui.label(RichText::new("F8").small().color(ACCENT_LIGHT))
-                                        .on_hover_text("Release keyboard");
-                                }
-                            }
-                        });
-                    }
-                });
-            });
+        self.settings_drawer(ctx);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -1597,7 +1651,7 @@ impl App {
                 if self.remote.session.is_some() {
                     self.desktop(ui);
                 } else {
-                    self.editor(ui);
+                    self.connection_preview(ui);
                 }
             });
         self.trust_dialog(ctx);
@@ -1628,8 +1682,8 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> egui
         egui::TextEdit::singleline(value)
             .id(egui::Id::new(("contact_field", label)))
             .hint_text(hint)
-            .margin(egui::Margin::symmetric(8, 7))
-            .desired_width(330.0),
+            .margin(egui::Margin::symmetric(8, 6))
+            .desired_width(ui.spacing().text_edit_width),
     );
     ui.end_row();
     response
@@ -1655,8 +1709,8 @@ fn password_field(ui: &mut egui::Ui, password: &mut String, remember: bool) -> e
             } else {
                 "Password"
             })
-            .margin(egui::Margin::symmetric(8, 7))
-            .desired_width(330.0),
+            .margin(egui::Margin::symmetric(8, 6))
+            .desired_width(ui.spacing().text_edit_width),
     );
     clear_history(ui.ctx());
     response

@@ -65,6 +65,7 @@
             SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
             postInstall = ''
               install -Dm644 assets/icons/LICENSE.qlementine-icons $out/share/licenses/rdper/LICENSE.qlementine-icons
+              install -Dm644 assets/fonts/Inter-LICENSE.txt $out/share/licenses/rdper/Inter-LICENSE.txt
               install -Dm644 vendor/iso7816/LICENSE-MIT $out/share/licenses/rdper/iso7816/LICENSE-MIT
               install -Dm644 vendor/iso7816/LICENSE-APACHE $out/share/licenses/rdper/iso7816/LICENSE-APACHE
             ''

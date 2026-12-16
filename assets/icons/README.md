@@ -22,3 +22,7 @@ The application icon (`../rdper.svg`) uses the same desktop asset in grey.
 | menu.svg | navigation/menu-burger.svg |
 
 See `LICENSE.qlementine-icons` for the full license.
+
+`chevron-left.svg`, `chevron-right.svg`, and `edit.svg` are also Qlementine
+assets, copied from Sift's `crates/ui/assets/icons` with the same white root
+colour adaptation.
