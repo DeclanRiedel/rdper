@@ -1,6 +1,7 @@
 //! State owned by one connection. Only the foreground view may capture input or clipboard.
 use crate::{
     config::{DisplayMode, Profile},
+    diagnostics::Failure,
     input::Input,
     session::{CertificateChallenge, Event, RemoteCursor, Session},
 };
@@ -26,6 +27,7 @@ pub(super) struct Desktop {
     pub(super) cursor: RemoteCursor,
     pub(super) cursor_texture: Option<egui::TextureHandle>,
     pub(super) notice: Option<String>,
+    pub(super) failure: Option<Failure>,
     pub(super) first_connected: bool,
     pub(super) has_connected: bool,
 }
@@ -51,6 +53,7 @@ impl Default for Desktop {
             cursor: RemoteCursor::Default,
             cursor_texture: None,
             notice: None,
+            failure: None,
             first_connected: false,
             has_connected: false,
         }
@@ -64,7 +67,9 @@ impl Desktop {
         if let Some(session) = &self.session {
             session.clipboard_focus(false);
             if let Err(error) = session.send(events) {
-                self.notice = Some(error.to_string());
+                let _ = error;
+                self.notice = Some(Failure::Input.to_string());
+                self.failure = Some(Failure::Input);
                 self.close();
             }
         }
@@ -93,7 +98,7 @@ impl Desktop {
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         if !events.iter().any(|event| matches!(event, Event::Closed(_))) {
-                            events.push(Event::Closed("Session ended.".into()));
+                            events.push(Event::Closed(Failure::Ended));
                         }
                         break;
                     }
@@ -146,7 +151,8 @@ impl Desktop {
                 }
                 Event::Closed(reason) => {
                     self.close();
-                    self.notice = Some(reason);
+                    self.notice = Some(reason.to_string());
+                    self.failure = Some(reason);
                 }
             }
         }

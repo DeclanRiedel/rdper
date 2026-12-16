@@ -7,6 +7,7 @@ mod config;
 mod contacts;
 mod credentials;
 mod cursor;
+mod diagnostics;
 mod display_channel;
 mod framebuffer;
 mod hardening;

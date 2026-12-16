@@ -25,6 +25,7 @@ use tokio::{
 use zeroize::Zeroizing;
 
 use crate::config::{Endpoint, Profile, Security, normalized_size};
+use crate::diagnostics::Failure;
 pub use crate::framebuffer::Frame;
 use crate::tls::fingerprint;
 use crate::{
@@ -54,7 +55,7 @@ pub enum Event {
     Reconnecting { attempt: u8, delay: u64 },
     Clipboard(Zeroizing<String>),
     Notice(&'static str),
-    Closed(String),
+    Closed(Failure),
 }
 
 #[derive(Default)]
@@ -111,7 +112,7 @@ impl Session {
         let callback_cancelled = Arc::clone(&cancelled);
         std::thread::Builder::new().name("rdper-session".into()).spawn(move || {
             let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
-                .map_err(anyhow::Error::from)
+                .map_err(|error| anyhow::Error::new(error).context(Failure::Worker))
                 .and_then(|runtime| runtime.block_on(async {
                     tokio::select! {
                         biased;
@@ -120,8 +121,8 @@ impl Session {
                     }
                 }));
             output.send(Event::Closed(match result {
-                Ok(()) => "Session ended.".into(),
-                Err(error) => format!("{error:#}"),
+                Ok(()) => Failure::Ended,
+                Err(error) => Failure::from_error(&error),
             }));
         }).context("Could not start the connection worker.")?;
         Ok(Self {
@@ -288,15 +289,7 @@ async fn run(
     output: &Output,
 ) -> Result<()> {
     output.send(Event::Status("Connecting to server…"));
-    let tcp = timeout(
-        Duration::from_secs(15),
-        TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
-    )
-    .await
-    .map_err(|_| TransportFailure("The server did not respond within 15 seconds."))?
-    .map_err(|_| {
-        TransportFailure("Could not reach the server. Check the address, port, and network.")
-    })?;
+    let tcp = connect_transport(&endpoint).await?;
     tcp.set_nodelay(true)?;
     let mut connector =
         connector::ClientConnector::new(build_config(&profile, password), tcp.local_addr()?)
@@ -318,7 +311,7 @@ async fn run(
         ironrdp_tokio::connect_begin(&mut framed, &mut connector),
     )
     .await
-    .context("RDP negotiation timed out.")??;
+    .context(Failure::Timeout)??;
 
     output.send(Event::Status("Checking server identity…"));
     let events = output.events.clone();
@@ -353,7 +346,7 @@ async fn run(
         }
         false
     });
-    let tls_config = crate::tls::client_config(pinned, callback)?;
+    let tls_config = crate::tls::client_config(pinned, callback).context(Failure::Certificate)?;
     let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(endpoint.host.clone())?;
     let tls = timeout(
         Duration::from_secs(140),
@@ -361,8 +354,8 @@ async fn run(
             .connect(server_name, framed.into_inner_no_leftover()),
     )
     .await
-    .context("TLS handshake timed out.")?
-    .context("The server's TLS connection could not be verified.")?;
+    .context(Failure::Timeout)?
+    .context(Failure::Certificate)?;
     use x509_cert::der::Decode as _;
     let cert = tls
         .get_ref()
@@ -399,7 +392,7 @@ async fn run(
         ),
     )
     .await
-    .context("Sign-in timed out.")??
+    .context(Failure::Timeout)??
     .into_connected()
     .context("The server redirected this session. Connect directly to the target server.")?;
     check_input_capabilities(result.input_flags)?;
@@ -522,7 +515,8 @@ async fn run(
                     output.cursor(RemoteCursor::Bitmap(pointer));
                 }
                 ActiveStageOutput::Terminate(reason) => {
-                    bail!("The server ended the session: {reason:?}")
+                    let _ = reason;
+                    return Err(Failure::Ended.into());
                 }
                 ActiveStageOutput::DeactivateAll => {
                     output.send(Event::Status("Updating remote desktop…"));
@@ -609,6 +603,32 @@ async fn run(
             ));
         }
     }
+}
+
+/// One deadline covers name lookup and all resolved-address connection attempts.
+async fn connect_transport(endpoint: &Endpoint) -> Result<TcpStream> {
+    timeout(Duration::from_secs(15), async {
+        let addresses: Vec<_> = tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
+            .await
+            .map_err(|_| Failure::Dns.transport())?
+            .take(32)
+            .collect();
+        if addresses.is_empty() {
+            return Err(Failure::Dns.transport());
+        }
+        TcpStream::connect(addresses.as_slice())
+            .await
+            .map_err(|error| {
+                match error.kind() {
+                    std::io::ErrorKind::ConnectionRefused => Failure::Refused,
+                    std::io::ErrorKind::TimedOut => Failure::Timeout,
+                    _ => Failure::Network,
+                }
+                .transport()
+            })
+    })
+    .await
+    .map_err(|_| Failure::Timeout.transport())?
 }
 
 fn new_image(width: u16, height: u16) -> Result<DecodedImage> {

@@ -11,6 +11,7 @@ use crate::{
         check_loaded_settings, normalized_size,
     },
     credentials::{Reply as CredentialReply, Worker as CredentialWorker},
+    diagnostics::Failure,
     icons::Icon,
     input::Input,
     session::{RemoteCursor, Session},
@@ -38,6 +39,7 @@ pub struct App {
     password: Zeroizing<String>,
     search: String,
     notice: Option<String>,
+    failure: Option<Failure>,
     delete_id: Option<Uuid>,
     fullscreen: bool,
     options_open: bool,
@@ -104,6 +106,7 @@ impl App {
             password: Zeroizing::new(String::new()),
             search: String::new(),
             notice: None,
+            failure: None,
             delete_id: None,
             fullscreen: false,
             options_open: false,
@@ -145,12 +148,16 @@ impl App {
     }
 
     fn load_password(&mut self) {
+        self.failure = None;
         self.clear_password();
         if self.draft.remember_password {
             let token = (self.draft.id, self.credential_revision);
             match self.credentials.load(self.draft.clone(), token.1) {
                 Ok(()) => self.loading_password = Some(token),
-                Err(error) => self.notice = Some(error),
+                Err(error) => {
+                    self.notice = Some(error);
+                    self.failure = Some(Failure::Vault);
+                }
             }
         }
     }
@@ -191,13 +198,17 @@ impl App {
         match self.persist() {
             Ok(()) => {
                 self.notice = None;
+                self.failure = None;
                 match self.credentials.save(
                     self.draft.clone(),
                     previous_profile,
                     self.password.clone(),
                 ) {
                     Ok(()) => self.saving_password = true,
-                    Err(error) => self.notice = Some(error),
+                    Err(error) => {
+                        self.notice = Some(error);
+                        self.failure = Some(Failure::Vault);
+                    }
                 }
                 true
             }
@@ -261,6 +272,7 @@ impl App {
             ctx.clone(),
         ) {
             Ok(session) => {
+                self.failure = None;
                 self.remote = Desktop::default();
                 self.remote.session = Some(session);
                 self.remote.session_title = self.draft.title().to_owned();
@@ -276,7 +288,10 @@ impl App {
                 self.remote.capture = false;
                 self.remote.input = Input::default();
             }
-            Err(error) => self.notice = Some(format!("{error:#}")),
+            Err(_) => {
+                self.notice = Some(Failure::Worker.to_string());
+                self.failure = Some(Failure::Worker);
+            }
         }
     }
 
@@ -290,7 +305,9 @@ impl App {
         if let Some(session) = &self.remote.session
             && let Err(error) = session.send(events)
         {
-            self.notice = Some(format!("{error:#}"));
+            let _ = error;
+            self.notice = Some(Failure::Input.to_string());
+            self.failure = Some(Failure::Input);
             self.disconnect();
         }
     }
@@ -339,6 +356,7 @@ impl App {
                         {
                             match result {
                                 Ok(Some(password)) => {
+                                    self.failure = None;
                                     self.password = password;
                                     self.password_updated = Instant::now();
                                     if reconnect {
@@ -361,6 +379,7 @@ impl App {
                                 }
                                 Err(error) => {
                                     self.notice = Some(error);
+                                    self.failure = Some(Failure::Vault);
                                 }
                             }
                         }
@@ -370,11 +389,13 @@ impl App {
                     self.saving_password = false;
                     if let Err(error) = result {
                         self.notice = Some(format!("Contact saved; {error}"));
+                        self.failure = Some(Failure::Vault);
                     } else if self.draft.id == id && self.remote.session.is_none() {
                         if self.draft.remember_password {
                             self.clear_password();
                         }
                         self.notice = None;
+                        self.failure = None;
                     }
                 }
                 CredentialReply::Forgotten { id, result } => {
@@ -457,6 +478,7 @@ impl App {
         self.draft = profile;
         self.clear_password();
         self.notice = None;
+        self.failure = None;
         self.focus_host = false;
         self.focus_password = true;
     }
@@ -1498,9 +1520,19 @@ impl eframe::App for App {
                 if let Some(message) = self.notice.clone().or_else(|| self.remote.notice.clone()) {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(&message);
+                        let failure = self.failure.or_else(|| if self.notice.is_none() { self.remote.failure } else { None });
+                        if let Some(failure) = failure {
+                            ui.label(RichText::new(failure.hint()).small().color(MUTED));
+                            if ui.small_button("Copy diagnostics").on_hover_text("Copies version, platform, failure code and display options. No server, account, password, fingerprint or raw error text.").clicked() {
+                                let profile = self.remote.active_profile.as_ref().unwrap_or(&self.draft);
+                                ctx.copy_text(crate::diagnostics::report(failure, profile, self.remote.desktop_size));
+                            }
+                        }
                         if Icon::Close.button(ui, "Dismiss").clicked() {
                             self.notice = None;
                             self.remote.notice = None;
+                            self.remote.failure = None;
+                            self.failure = None;
                         }
                     });
                     ui.add_space(8.0);

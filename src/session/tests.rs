@@ -493,3 +493,51 @@ async fn dropping_session_cancels_pending_certificate_prompt() {
         })
         .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn refused_transport_reports_a_stable_category() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = Endpoint::parse(&listener.local_addr().unwrap().to_string()).unwrap();
+    drop(listener);
+    let error = connect_transport(&endpoint).await.unwrap_err();
+    assert_eq!(Failure::from_error(&error), Failure::Refused);
+    assert!(error.chain().any(|cause| cause.is::<TransportFailure>()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn malformed_negotiation_reports_protocol_failure_without_retry() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 1024];
+        let _ = stream.read(&mut request).await;
+        stream.write_all(&[0, 0, 0, 4]).await.unwrap();
+    });
+    let session = Session::start(
+        Profile {
+            address: address.to_string(),
+            username: "alice".into(),
+            ..Profile::default()
+        },
+        Zeroizing::new("fixture-password".into()),
+        None,
+        egui::Context::default(),
+    )
+    .unwrap();
+    loop {
+        match next_event(&session.events).await {
+            Event::Closed(reason) => {
+                assert_eq!(reason, Failure::Protocol);
+                break;
+            }
+            Event::Reconnecting { .. } => panic!("malformed protocol was retried"),
+            Event::Connected | Event::Certificate(_) => {
+                panic!("invalid negotiation advanced to authentication")
+            }
+            _ => {}
+        }
+    }
+    server.await.unwrap();
+}
