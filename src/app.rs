@@ -19,6 +19,7 @@ use crate::{
 
 mod contact_actions;
 mod desktop;
+mod trust;
 use desktop::Desktop;
 
 const MAX_SESSIONS: usize = 8;
@@ -40,6 +41,8 @@ pub struct App {
     search: String,
     notice: Option<String>,
     failure: Option<Failure>,
+    trust_open: bool,
+    trust_endpoint: Option<String>,
     delete_id: Option<Uuid>,
     fullscreen: bool,
     options_open: bool,
@@ -107,6 +110,8 @@ impl App {
             search: String::new(),
             notice: None,
             failure: None,
+            trust_open: false,
+            trust_endpoint: None,
             delete_id: None,
             fullscreen: false,
             options_open: false,
@@ -655,6 +660,12 @@ impl App {
                             );
                             ui.close();
                         }
+                        if ui.button("Server trust…").clicked() {
+                            self.show_trust(
+                                self.draft.validate().ok().map(|endpoint| endpoint.key()),
+                            );
+                            ui.close();
+                        }
                         let previous = self.settings.contact_sort;
                         ui.separator();
                         for sort in [crate::contacts::Sort::Name, crate::contacts::Sort::Recent] {
@@ -775,6 +786,14 @@ impl App {
                             }
                         }
                         response.context_menu(|ui| {
+                            if ui.button("Server trust…").clicked() {
+                                self.show_trust(
+                                    crate::config::Endpoint::parse(&profile.address)
+                                        .ok()
+                                        .map(|endpoint| endpoint.key()),
+                                );
+                                ui.close();
+                            }
                             if ui
                                 .button(if profile.favorite {
                                     "Unfavorite"
@@ -1543,6 +1562,7 @@ impl eframe::App for App {
                     self.editor(ui);
                 }
             });
+        self.trust_dialog(ctx);
         self.certificate_dialog(ctx);
         self.delete_dialog(ctx);
         self.import_dialog(ctx);
@@ -1800,6 +1820,12 @@ mod tests {
                     profiles.push(profile);
                 }
                 assert_eq!(app.background.len(), 1);
+                for profile in &profiles {
+                    let endpoint = profile.validate().unwrap().key();
+                    assert!(app.endpoint_in_use(&endpoint));
+                    assert!(app.forget_trust(&endpoint).is_err());
+                    assert!(app.settings.certificates.contains_key(&endpoint));
+                }
                 let first_frame = app.background[0].session.as_ref().unwrap().frame.clone();
                 app.select_contact(profiles[0].clone());
                 assert!(Arc::ptr_eq(
