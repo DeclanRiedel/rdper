@@ -496,9 +496,10 @@ async fn dropping_session_cancels_pending_certificate_prompt() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn refused_transport_reports_a_stable_category() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = Endpoint::parse(&listener.local_addr().unwrap().to_string()).unwrap();
-    drop(listener);
+    // Keep the port reserved without listening; parallel fixtures cannot reuse it.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let endpoint = Endpoint::parse(&socket.local_addr().unwrap().to_string()).unwrap();
     let error = connect_transport(&endpoint).await.unwrap_err();
     assert_eq!(Failure::from_error(&error), Failure::Refused);
     assert!(error.chain().any(|cause| cause.is::<TransportFailure>()));

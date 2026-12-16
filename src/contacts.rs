@@ -16,14 +16,6 @@ pub enum Sort {
     Name,
     Recent,
 }
-impl Sort {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Name => "Name",
-            Self::Recent => "Recent",
-        }
-    }
-}
 
 pub fn sort(profiles: &mut [Profile], order: Sort) {
     use std::cmp::Reverse;

@@ -3,6 +3,7 @@
 mod app;
 mod auth_network;
 mod clipboard;
+mod commands;
 mod config;
 mod contacts;
 mod credentials;

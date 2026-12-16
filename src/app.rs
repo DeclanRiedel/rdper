@@ -19,8 +19,11 @@ use crate::{
 
 mod contact_actions;
 mod desktop;
+mod keyboard;
 mod trust;
+use crate::commands::Command;
 use desktop::Desktop;
+use keyboard::Keyboard;
 
 const MAX_SESSIONS: usize = 8;
 
@@ -31,6 +34,7 @@ const ACCENT: Color32 = Color32::from_rgb(0, 73, 83);
 const ACCENT_LIGHT: Color32 = Color32::from_rgb(105, 177, 178);
 
 pub struct App {
+    keys: Keyboard,
     remote: Desktop,
     background: Vec<Desktop>,
     settings: Settings,
@@ -99,13 +103,17 @@ impl App {
             },
             Err(error) => (None, Settings::default(), Some(format!("{error:#}"))),
         };
+        let mut initial_contacts = settings.connections.clone();
+        crate::contacts::sort(&mut initial_contacts, settings.contact_sort);
+        let draft = initial_contacts.into_iter().next().unwrap_or_default();
         Self {
+            keys: Keyboard::default(),
             remote: Desktop::default(),
             background: Vec::new(),
             settings,
             store,
             storage_error,
-            draft: Profile::default(),
+            draft,
             password: Zeroizing::new(String::new()),
             search: String::new(),
             notice: None,
@@ -115,7 +123,7 @@ impl App {
             delete_id: None,
             fullscreen: false,
             options_open: false,
-            focus_host: true,
+            focus_host: false,
             focus_password: false,
             credentials: CredentialWorker::new(ctx.clone()),
             credential_revision: 0,
@@ -263,6 +271,7 @@ impl App {
                 self.pending_reconnect = self.loading_password.is_some();
             } else {
                 self.notice = Some("Enter a password.".into());
+                self.focus_password = true;
             }
             return;
         }
@@ -301,6 +310,8 @@ impl App {
     }
 
     fn disconnect(&mut self) {
+        self.keys.remote_input = None;
+        self.keys.enter_remote = None;
         self.remote.release();
         self.remote = Desktop::default();
         self.last_contact_click = None;
@@ -375,6 +386,7 @@ impl App {
                                     }
                                 }
                                 Ok(None) => {
+                                    self.focus_password = true;
                                     if reconnect {
                                         self.notice = Some(
                                             "No saved password. Enter a password to connect."
@@ -429,7 +441,18 @@ impl App {
                 }
             }
         }
+        let remote_owned_input = self.remote.capture;
         self.remote.poll(ctx, true);
+        if remote_owned_input && !self.remote.connected {
+            self.keys.interrupted_frame = true;
+            if self.remote.session.is_some() {
+                self.keys.enter_remote = self
+                    .remote
+                    .active_profile
+                    .as_ref()
+                    .map(|profile| profile.id);
+            }
+        }
         for desktop in &mut self.background {
             desktop.poll(ctx, false);
         }
@@ -443,6 +466,9 @@ impl App {
         }
         if !recent.is_empty() {
             self.mark_recent(&recent);
+        }
+        if self.remote.session.is_none() && self.loading_password.is_none() {
+            self.keys.enter_remote = None;
         }
         if let Some(result) = self
             .export_result
@@ -472,6 +498,14 @@ impl App {
     }
 
     fn select_contact(&mut self, profile: Profile) {
+        self.keys.leader.cancel();
+        self.keys.remote_input = None;
+        self.keys.origin = None;
+        self.keys.enter_remote = None;
+        self.keys.search_origin = None;
+        self.keys.pending_g = false;
+        self.keys.insert_mode = false;
+        self.keys.editor_origin = None;
         if self.remote.active_profile.as_ref().map(|p| p.id) != Some(profile.id) {
             self.park_current();
             if let Some(index) = self.background.iter().position(|desktop| {
@@ -485,7 +519,7 @@ impl App {
         self.notice = None;
         self.failure = None;
         self.focus_host = false;
-        self.focus_password = true;
+        self.focus_password = false;
     }
 
     fn start_import(&mut self, paths: Vec<std::path::PathBuf>) {
@@ -565,7 +599,7 @@ impl App {
                     let width = (ui.available_width() - 72.0).max(40.0);
                     let search = ui.add(
                         egui::TextEdit::singleline(&mut self.search)
-                            .id_salt("contact_search")
+                            .id(egui::Id::new("contact_search"))
                             .hint_text("Filter")
                             .frame(false)
                             .desired_width(width),
@@ -621,65 +655,20 @@ impl App {
                         .on_hover_text("New connection")
                         .clicked()
                     {
-                        self.select_contact(Profile::default());
-                        self.focus_host = true;
-                        self.focus_password = false;
+                        self.run_command(Command::NewContact, ctx);
                     }
                     let menu = Icon::Settings.button(ui, "Contacts");
                     egui::Popup::menu(&menu).show(|ui| {
-                        if ui
-                            .add_enabled(
-                                self.import_result.is_none(),
-                                egui::Button::new("Import contacts…"),
-                            )
-                            .clicked()
-                        {
-                            self.import_path =
-                                Some(crate::import::default_path().to_string_lossy().into_owned());
-                            ui.close();
+                        for command in [
+                            Command::ImportContacts,
+                            Command::ExportContacts,
+                            Command::ServerTrust,
+                        ] {
+                            self.command_menu_item(ui, command);
                         }
-                        if ui
-                            .add_enabled(
-                                self.export_result.is_none()
-                                    && !self.settings.connections.is_empty(),
-                                egui::Button::new("Export contacts…"),
-                            )
-                            .clicked()
-                        {
-                            let base = directories::UserDirs::new()
-                                .and_then(|dirs| dirs.download_dir().map(std::path::Path::to_owned))
-                                .or_else(|| {
-                                    directories::BaseDirs::new()
-                                        .map(|dirs| dirs.home_dir().to_owned())
-                                })
-                                .unwrap_or_default();
-                            self.export_path = Some(
-                                base.join("rdper-contacts.json")
-                                    .to_string_lossy()
-                                    .into_owned(),
-                            );
-                            ui.close();
-                        }
-                        if ui.button("Server trust…").clicked() {
-                            self.show_trust(
-                                self.draft.validate().ok().map(|endpoint| endpoint.key()),
-                            );
-                            ui.close();
-                        }
-                        let previous = self.settings.contact_sort;
                         ui.separator();
-                        for sort in [crate::contacts::Sort::Name, crate::contacts::Sort::Recent] {
-                            ui.selectable_value(
-                                &mut self.settings.contact_sort,
-                                sort,
-                                format!("Sort: {}", sort.label()),
-                            );
-                        }
-                        if self.settings.contact_sort != previous
-                            && let Err(error) = self.persist()
-                        {
-                            self.settings.contact_sort = previous;
-                            self.notice = Some(format!("Could not save sorting: {error:#}"));
+                        for command in [Command::SortName, Command::SortRecent] {
+                            self.command_menu_item(ui, command);
                         }
                     });
                 });
@@ -853,6 +842,9 @@ impl App {
             || self.delete_id.is_some()
             || self.trust_open
             || self.remote.certificate.is_some()
+            || self.keys.palette.is_some()
+            || self.keys.help
+            || self.keys.display
     }
 
     fn editor(&mut self, ui: &mut egui::Ui) {
@@ -981,7 +973,7 @@ impl App {
                     )
                     .clicked();
                 if connect || connect_enter {
-                    self.connect(ui.ctx());
+                    self.run_command(Command::Connect,ui.ctx());
                 }
                 if ui
                     .add_enabled(
@@ -1100,6 +1092,23 @@ impl App {
             });
             return;
         };
+        if self.keys.enter_remote == Some(self.draft.id)
+            && self.remote.connected
+            && !self.modal_open()
+            && !self.keys.inhibit_remote
+            && self.keys.leader.prefix.is_none()
+            && ui.input(|input| {
+                input.focused
+                    && self.keys.held.is_empty()
+                    && input.modifiers == egui::Modifiers::NONE
+                    && !input.pointer.any_pressed()
+            })
+        {
+            self.remote.capture = true;
+            self.keys.insert_mode = false;
+            self.keys.enter_remote = None;
+            ui.ctx().request_repaint();
+        }
         let available = ui.available_size();
         if self.draft.display_mode == DisplayMode::Resize
             && self.remote.connected
@@ -1155,8 +1164,35 @@ impl App {
                     egui::Image::new((texture.id(), size)).sense(egui::Sense::click_and_drag()),
                 );
                 let visible = rect.intersect(ui.clip_rect());
+                let clicked_elsewhere = ui.input(|input| {
+                    input.pointer.any_pressed()
+                        && input
+                            .pointer
+                            .interact_pos()
+                            .is_some_and(|position| !visible.contains(position))
+                });
+                if self.remote.capture
+                    && !clicked_elsewhere
+                    && !self.modal_open()
+                    && !egui::Popup::is_any_open(ui.ctx())
+                {
+                    response.request_focus();
+                    ui.memory_mut(|memory| {
+                        memory.set_focus_lock_filter(
+                            response.id,
+                            egui::EventFilter {
+                                tab: true,
+                                horizontal_arrows: true,
+                                vertical_arrows: true,
+                                escape: true,
+                            },
+                        )
+                    });
+                }
                 if self.remote.connected
                     && !self.modal_open()
+                    && !self.keys.inhibit_remote
+                    && self.keys.leader.prefix.is_none()
                     && (response.clicked()
                         || response.drag_started()
                         || ui.input(|input| {
@@ -1169,65 +1205,83 @@ impl App {
                 {
                     response.request_focus();
                     self.remote.capture = true;
+                    self.keys.insert_mode = false;
+                    ui.ctx().request_repaint();
                 }
                 if ui.input(|input| input.key_pressed(egui::Key::F8)) {
                     response.surrender_focus();
                     self.remote.capture = false;
                 }
                 if self.modal_open()
+                    || self.keys.leader.prefix.is_some()
+                    || self.keys.inhibit_remote
                     || !self.remote.connected
                     || !ui.input(|input| input.focused)
                     || !response.has_focus()
                 {
                     self.remote.capture = false;
                 }
+                let captured = self.keys.remote_input.take().filter(|input| {
+                    self.remote
+                        .active_profile
+                        .as_ref()
+                        .is_some_and(|profile| profile.id == input.id)
+                });
                 let events = if self.remote.capture {
-                    ui.input(|input| {
-                        let share = self
-                            .remote
-                            .active_profile
-                            .as_ref()
-                            .is_some_and(|p| p.share_clipboard);
-                        if let Some(session) = &self.remote.session {
-                            session.clipboard_focus(self.remote.capture && self.remote.connected);
-                        }
-                        let has_paste = share
-                            && input
-                                .events
-                                .iter()
-                                .any(|event| matches!(event, egui::Event::Paste(_)));
-                        let events: Vec<_> = input
-                            .events
-                            .iter()
-                            .filter(|event| {
-                                !has_paste
-                                    || !matches!(
-                                        event,
-                                        egui::Event::Paste(_)
-                                            | egui::Event::Key {
-                                                key: egui::Key::V,
-                                                ..
-                                            }
-                                    )
+                    let (source, modifiers) = captured
+                        .map(|input| (input.events, input.modifiers))
+                        .unwrap_or_else(|| {
+                            ui.input(|input| {
+                                (
+                                    input
+                                        .events
+                                        .iter()
+                                        .filter(|event| !keyboard::keyboard_event(event))
+                                        .cloned()
+                                        .collect(),
+                                    input.modifiers,
+                                )
                             })
-                            .cloned()
-                            .collect();
-                        if has_paste && let Some(session) = &self.remote.session {
-                            for event in &input.events {
-                                if let egui::Event::Paste(text) = event
-                                    && let Err(error) = session.paste(text.clone())
-                                {
-                                    self.notice = Some(error.to_string());
-                                }
+                        });
+                    let share = self
+                        .remote
+                        .active_profile
+                        .as_ref()
+                        .is_some_and(|profile| profile.share_clipboard);
+                    if let Some(session) = &self.remote.session {
+                        session.clipboard_focus(true);
+                    }
+                    let has_paste = share
+                        && source
+                            .iter()
+                            .any(|event| matches!(event, egui::Event::Paste(_)));
+                    let events: Vec<_> = source
+                        .iter()
+                        .filter(|event| {
+                            !has_paste
+                                || !matches!(
+                                    event,
+                                    egui::Event::Paste(_)
+                                        | egui::Event::Key {
+                                            key: egui::Key::V,
+                                            ..
+                                        }
+                                )
+                        })
+                        .cloned()
+                        .collect();
+                    if has_paste && let Some(session) = &self.remote.session {
+                        for event in &source {
+                            if let egui::Event::Paste(text) = event
+                                && let Err(error) = session.paste(text.clone())
+                            {
+                                self.notice = Some(error.to_string());
                             }
                         }
-                        self.remote.input.translate(
-                            &events,
-                            input.modifiers,
-                            rect,
-                            self.remote.desktop_size,
-                        )
-                    })
+                    }
+                    self.remote
+                        .input
+                        .translate(&events, modifiers, rect, self.remote.desktop_size)
                 } else {
                     if let Some(session) = &self.remote.session {
                         session.clipboard_focus(false);
@@ -1398,8 +1452,8 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl App {
+    fn ui(&mut self, ctx: &egui::Context) {
         if self.modal_open() {
             self.remote.release();
         }
@@ -1407,23 +1461,7 @@ impl eframe::App for App {
         if self.import_result.is_some() || self.export_result.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        if !self.remote.capture
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
-        {
-            self.sidebar_visible = true;
-            self.focus_search = true;
-        }
-        if self.remote.connected
-            && ctx.input_mut(|input| {
-                input.consume_key(
-                    egui::Modifiers::CTRL | egui::Modifiers::ALT,
-                    egui::Key::Enter,
-                )
-            })
-        {
-            self.fullscreen = !self.fullscreen;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
-        }
+        self.keyboard_input(ctx);
         if self.import_result.is_none() {
             let paths: Vec<_> = ctx.input(|input| {
                 input
@@ -1445,6 +1483,7 @@ impl eframe::App for App {
         if !self.password.is_empty() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
+        let transient_was_open = self.modal_open();
         // Lay out the sidebar first so it fills the entire window height;
         // the session toolbar belongs to the remote-desktop pane only.
         if self.sidebar_visible {
@@ -1459,7 +1498,10 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if Icon::Menu.button(ui, "Toggle connections").clicked() {
-                        self.sidebar_visible = !self.sidebar_visible;
+                        self.run_command(Command::ToggleSidebar,ctx);
+                    }
+                    if ui.add(egui::Button::new(RichText::new(self.keyboard_mode(ctx)).small().color(MUTED)).frame(false)).on_hover_text("Space: commands · /: contacts · ?: keyboard reference · F8: release remote input").clicked() {
+                        self.run_command(Command::Help, ctx);
                     }
                     if self.remote.session.is_some() {
                         ui.label(RichText::new(&self.remote.session_title).strong());
@@ -1479,7 +1521,7 @@ impl eframe::App for App {
                                 )
                                 .clicked()
                             {
-                                self.disconnect();
+                                self.run_command(Command::CloseSession,ctx);
                             }
                             if self.remote.connected {
                                 let (icon, tooltip) = if self.fullscreen {
@@ -1488,28 +1530,11 @@ impl eframe::App for App {
                                     (Icon::Maximize, "Fullscreen")
                                 };
                                 if icon.button(ui, tooltip).clicked() {
-                                    self.fullscreen = !self.fullscreen;
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
-                                        self.fullscreen,
-                                    ));
+                                    self.run_command(Command::ToggleFullscreen,ctx);
                                 }
                                 let keys = Icon::Keyboard.button(ui, "Remote keys");
                                 egui::Popup::menu(&keys).show(|ui| {
-                                    if ui.button("Ctrl+Alt+Del").clicked() {
-                                        let events = self.remote.input.ctrl_alt_delete();
-                                        self.send(events);
-                                        ui.close();
-                                    }
-                                    if ui.button("Alt+Tab").clicked() {
-                                        let events = self.remote.input.shortcut(&[0x38, 0x0f]);
-                                        self.send(events);
-                                        ui.close();
-                                    }
-                                    if ui.button("Windows / Super").clicked() {
-                                        let events = self.remote.input.shortcut(&[0xe05b]);
-                                        self.send(events);
-                                        ui.close();
-                                    }
+                                    for command in [Command::CtrlAltDelete,Command::AltTab,Command::SuperKey,Command::Help] {self.command_menu_item(ui,command);}
                                     if ui.button("Release keyboard (F8)").clicked() {
                                         self.remote.capture = false;
                                         let events = self.remote.input.release();
@@ -1580,6 +1605,10 @@ impl eframe::App for App {
         self.delete_dialog(ctx);
         self.import_dialog(ctx);
         self.export_dialog(ctx);
+        self.keyboard_ui(ctx);
+        if transient_was_open && !self.modal_open() {
+            self.restore_command_focus(ctx);
+        }
         if self.fullscreen && self.remote.session.is_none() {
             self.fullscreen = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -1587,10 +1616,17 @@ impl eframe::App for App {
     }
 }
 
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ui(ctx);
+    }
+}
+
 fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> egui::Response {
     ui.label(label);
     let response = ui.add(
         egui::TextEdit::singleline(value)
+            .id(egui::Id::new(("contact_field", label)))
             .hint_text(hint)
             .margin(egui::Margin::symmetric(8, 7))
             .desired_width(330.0),

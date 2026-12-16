@@ -47,7 +47,7 @@ cargo run --locked
 
 Addresses can be hostnames, IPv4 addresses, or IPv6 addresses. Port defaults to 3389. Examples: `server.example`, `10.0.0.8:3390`, `[2001:db8::1]:3389`.
 
-**Options** contains domain, security, display mode, and desktop resolution. While connected, open the resolution control in the toolbar to choose fit to window, actual size with 50–200% zoom, or automatic remote resizing. Presets and custom dimensions can change the remote resolution without disconnecting when the server supports the RDP Display Control channel. A reconnect action is available for other servers. Display preferences are saved per contact. The menu icon hides the sidebar; the active contact has a solid midnight-green background. Double-click a contact or press Enter in search to connect. Ctrl+K (Cmd+K on macOS, after releasing the remote keyboard with F8) focuses search; Up/Down selects matches. Right-click a contact to duplicate it. The contacts menu imports Remmina files or a folder; dropping `.remmina` files onto rdper also imports them. Imports skip duplicates and never copy passwords, certificate trust, or plaintext RDP settings. SSH-tunnel profiles require a separately configured tunnel.
+**Options** contains domain, security, display mode, and desktop resolution. While connected, open the resolution control in the toolbar to choose fit to window, actual size with 50–200% zoom, or automatic remote resizing. Presets and custom dimensions can change the remote resolution without disconnecting when the server supports the RDP Display Control channel. A reconnect action is available for other servers. Display preferences are saved per contact. The menu icon hides the sidebar; the active contact has a solid midnight-green background. Double-click a contact or press Enter in search to connect. In local NORMAL mode, `/` focuses search; Up/Down selects matches. F8 releases remote input before local navigation. Right-click a contact to duplicate it. The contacts menu imports Remmina files or a folder; dropping `.remmina` files onto rdper also imports them. Imports skip duplicates and never copy passwords, certificate trust, or plaintext RDP settings. SSH-tunnel profiles require a separately configured tunnel.
 
 Right-click a contact to favorite it; favorites stay first. The contacts menu sorts by name or most recent successful connection and remembers that choice. Failed attempts do not change recent history. **Export contacts** writes a portable JSON file without passwords, vault identifiers, certificate trust, clipboard permissions or recent history. Existing files are preserved; choose a new filename. Import that JSON through **Import contacts** or drop it onto rdper; imported contacts receive new IDs, password remembering and clipboard sharing are off, and duplicate endpoints/accounts are skipped. Exports include server addresses and usernames, so share them deliberately.
 
@@ -64,6 +64,44 @@ Connection failures distinguish DNS, refused ports, timeouts, sign-in, incompati
 New contacts default to **NLA required**. Select **TLS (for xrdp)** only for servers that do not offer NLA; **Allow TLS fallback** explicitly permits either mode. TLS 1.2 or 1.3 is required and unencrypted standard RDP security is disabled. A changed remembered certificate always needs approval, even if the replacement has a valid CA chain.
 
 Windows servers need Remote Desktop enabled and an account allowed to log in. Linux servers need an RDP service such as xrdp or GNOME Remote Desktop. Network access to the configured RDP port is required.
+
+## Keyboard
+
+rdper follows [Tern](https://github.com/DeclanRiedel/tern/blob/main/src/commands.rs) and [Sift](https://github.com/DeclanRiedel/sift/blob/master/docs/PLANS/keyboard-first-desktop.md): local Vim navigation, plus a shared application command vocabulary. The compact toolbar mode shows **NORMAL**, **INSERT**, **COMMAND**, **WAIT** or **REMOTE**. Click it or press `?` in NORMAL mode for the keyboard reference.
+
+| Local key | Action |
+| --- | --- |
+| `j` / `k`, arrows | Select contacts |
+| `gg` / `G`, Home / End | First / last matching contact |
+| `Enter` / `l` | Connect or enter the selected live session |
+| `i` | Edit a form, or enter the connected desktop |
+| `h`, Tab, `Ctrl+W h/l` | Focus contacts or the right pane |
+| `/` | Filter contacts; Enter connects, Escape restores the previous filter/selection |
+| `[` / `]` | Previous / next open session |
+| `:` | Search commands by label, command ID or shortcut |
+| `Space` | Start an application command |
+| `Ctrl+K` / `Cmd+K` | Start the same command language while typing |
+| `Esc` | Cancel a transient surface or return to NORMAL |
+| `F8` | Release remote keyboard/mouse capture |
+
+Application commands use **Space → family → action**, with no timeout. A compact, horizontally scrolling which-key strip shows valid continuations. Backspace moves up a prefix; Escape cancels and restores the previous focus. Invalid keys, text and clipboard pastes are consumed by command mode. They are never replayed into a form or remote desktop. In INSERT mode, spaces and punctuation remain literal and Tab/Space keep their native form-control behavior until Escape. Captured RDP input belongs to the server: Space, Ctrl+K, Vim keys, colon and question mark pass through normally. Release it with F8 before using local commands. Ctrl+Alt+Enter remains the fullscreen shortcut.
+
+| Leader sequence | Action |
+| --- | --- |
+| `f s` / `f c` / `?` | Find contacts / commands / keyboard reference |
+| `g c` / `g e` / `g r` | Focus contacts / edit contact / enter remote desktop |
+| `w h` / `w l` | Focus left / right pane |
+| `c n` / `c e` / `c s` | New / edit / save contact |
+| `c d` / `c f` / `c x` | Duplicate / favorite / open delete confirmation |
+| `c i` / `c o` / `c t` | Import / export / server trust |
+| `c a` / `c r` | Sort by name / recent connection |
+| `s c` / `s x` / `s r` | Connect / close / reconnect selected session |
+| `s n` / `s p` | Next / previous open session |
+| `s d` / `s t` / `s w` | Send Ctrl+Alt+Del / Alt+Tab / Windows key |
+| `v s` / `v o` / `v m` | Sidebar / connection options / fullscreen |
+| `v d` / `v f` / `v a` / `v r` | Display options / fit / actual size / automatic remote resizing |
+
+The palette and hints share the command registry with pointer menus. Unavailable commands stay visible with a reason; admission is checked again when a command runs. Contact deletion still requires the existing confirmation, and Escape never approves certificate trust. Entering a remote desktop waits for its first frame and for the command's keys and modifiers to be released. WAIT consumes early keyboard input until capture is ready; F8 cancels the wait. Switching contacts cancels a pending capture request.
 
 ## What's included
 
